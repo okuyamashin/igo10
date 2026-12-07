@@ -50,12 +50,14 @@
       <div class="count"><span class="dot w"></span>CPU <b id="cw">0</b>/10</div>
     </div>
     <div id="status"></div>
+    <div id="aiStatus" class="note"></div>
 
     <section id="sim" hidden>
       <div class="label"><span id="simLabel">AIが打ち切り中</span><span id="timeLeft"></span></div>
       <div class="bar"><div id="barFill"></div></div>
       <div class="winbar"><div id="bWin">黒 50%</div><div id="wWin">白 50%</div></div>
       <div class="stats">
+        <span>AIの見立て</span><b id="sEst">-</b>
         <span>打ち切った局数</span><b id="sGames">0</b>
         <span>平均の差</span><b id="sMargin">-</b>
         <span>デモ対局の結果</span><b id="sDemo">-</b>
@@ -77,7 +79,7 @@
       <button id="restart">最初から</button>
       <button id="camReset">視点を戻す</button>
     </div>
-    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>続きを打つAIは「ほぼランダムに打つ、自分の眼は埋めない、アタリの石は取る」だけの簡易版です。コンセプト確認用で、後でKataGoのネットに差し替える想定です。</p>
+    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
   </aside>
 </main>
 
@@ -153,6 +155,16 @@ class Game {
     return true;
   }
   pass() { this.ko = -1; }
+  // 各石の連の呼吸点の数（3以上は3）を out に書く
+  libMap(out) {
+    out.fill(0);
+    const b = this.b;
+    for (let p = W + 1; p < SIZE - W - 1; p++) {
+      if ((b[p] !== BLACK && b[p] !== WHITE) || out[p]) continue;
+      const l = Math.min(3, this.libs(p, 1000));
+      for (let k = 0; k < this.gn; k++) out[this.grp[k]] = l;
+    }
+  }
   isEye(p, c) {
     const b = this.b;
     for (let i = 0; i < 4; i++) { const v = b[p + DIRS[i]]; if (v !== c && v !== EDGE) return false; }
@@ -235,6 +247,344 @@ self.onmessage = function (e) {
 };
 </script>
 
+<!-- KataGoのネット。WorkerでTensorFlow.jsと一緒に動かす -->
+<script id="nn-src" type="text/plain">
+// ===== KataGoのネット（モデル形式 v8〜v14 の残差ネット）=====
+// 形式とネットの構造は KataGo（lightvector）と web-katrain（MIT）を参考にした。
+const NN_SP = 22, NN_GL = 19, NN_PTS = N * N;
+
+class BinReader {
+  constructor(u8) { this.d = u8; this.i = 0; this.td = new TextDecoder(); }
+  ws() { const d = this.d; while (this.i < d.length) { const b = d[this.i]; if (b === 32 || b === 10 || b === 13 || b === 9) this.i++; else break; } }
+  tok() {
+    this.ws();
+    const d = this.d, s = this.i;
+    while (this.i < d.length) { const b = d[this.i]; if (b === 32 || b === 10 || b === 13 || b === 9) break; this.i++; }
+    if (this.i === s) throw new Error('モデルファイルが途中で終わっています');
+    return this.td.decode(d.subarray(s, this.i));
+  }
+  int() { return parseInt(this.tok(), 10); }
+  float() { return parseFloat(this.tok()); }
+  floats(n) {
+    this.ws();
+    const d = this.d, i = this.i;
+    if (!(d[i] === 64 && d[i + 1] === 66 && d[i + 2] === 73 && d[i + 3] === 78 && d[i + 4] === 64)) throw new Error('@BIN@ が見つかりません');
+    this.i += 5;
+    const s = d.byteOffset + this.i;
+    const out = new Float32Array(d.buffer.slice(s, s + n * 4));
+    this.i += n * 4;
+    return out;
+  }
+}
+
+function parseKataGoModel(u8) {
+  const r = new BinReader(u8);
+  const name = r.tok(), version = r.int();
+  if (version < 8 || version > 14) throw new Error(`対応していないモデル形式です（version ${version}）`);
+  const nIn = r.int(), nGl = r.int();
+  if (nIn !== NN_SP || nGl !== NN_GL) throw new Error('入力の数が想定と違います');
+  const post = { scoreMean: 20, lead: 20 };
+  if (version >= 13) { const v = []; for (let i = 0; i < 7; i++) v.push(r.float()); post.scoreMean = v[1]; post.lead = v[3]; }
+
+  const conv = () => { r.tok(); const ky = r.int(), kx = r.int(), ic = r.int(), oc = r.int(); r.int(); r.int(); return { ky, kx, ic, oc, w: r.floats(ky * kx * ic * oc) }; };
+  const mat = () => { r.tok(); const ic = r.int(), oc = r.int(); return { ic, oc, w: r.floats(ic * oc) }; };
+  const bias = () => { r.tok(); const c = r.int(); return { c, w: r.floats(c) }; };
+  const bn = () => {
+    r.tok();
+    const c = r.int(), eps = r.float(), hasScale = r.int(), hasBias = r.int();
+    const mean = r.floats(c), vari = r.floats(c);
+    const sc = hasScale ? r.floats(c) : null, bi = hasBias ? r.floats(c) : null;
+    const s = new Float32Array(c), b = new Float32Array(c);
+    for (let i = 0; i < c; i++) { s[i] = (sc ? sc[i] : 1) / Math.sqrt(vari[i] + eps); b[i] = (bi ? bi[i] : 0) - s[i] * mean[i]; }
+    return { c, s, b };
+  };
+  const act = () => {
+    r.tok();
+    if (version < 11) return 'relu';
+    const k = r.tok();
+    return k === 'ACTIVATION_MISH' ? 'mish' : k === 'ACTIVATION_IDENTITY' ? 'id' : 'relu';
+  };
+
+  r.tok();
+  const nBlocks = r.int(), trunkC = r.int();
+  r.int(); r.int(); r.int(); r.int();
+  const conv1 = conv(), ginput = mat();
+  const blocks = [];
+  for (let n = 0; n < nBlocks; n++) {
+    const kind = r.tok(); r.tok();
+    if (kind === 'ordinary_block') {
+      const pre = bn(), pa = act(), w1 = conv(), mid = bn(), ma = act(), w2 = conv();
+      blocks.push({ k: 'o', pre, pa, w1, mid, ma, w2 });
+    } else if (kind === 'gpool_block') {
+      const pre = bn(), pa = act(), w1a = conv(), w1b = conv(), gbn = bn(), ga = act(), w1r = mat(), mid = bn(), ma = act(), w2 = conv();
+      blocks.push({ k: 'g', pre, pa, w1a, w1b, gbn, ga, w1r, mid, ma, w2 });
+    } else throw new Error(`対応していないブロックです: ${kind}`);
+  }
+  const tip = bn(), tipA = act();
+
+  r.tok();
+  const p1 = conv(), g1 = conv(), g1bn = bn(), g1a = act(), gpb = mat(), p1bn = bn(), p1a = act(), p2 = conv(), pass = mat();
+  r.tok();
+  const v1 = conv(), v1bn = bn(), v1a = act(), v2 = mat(), v2b = bias(), v2a = act(), v3 = mat(), v3b = bias(), sv3 = mat(), sv3b = bias(), own = conv();
+
+  return { name, version, post, trunkC, conv1, ginput, blocks, tip, tipA,
+    policy: { p1, g1, g1bn, g1a, gpb, p1bn, p1a, p2, pass },
+    value: { v1, v1bn, v1a, v2, v2b, v2a, v3, v3b, sv3, sv3b, own } };
+}
+
+// 読み込んだ重みを TensorFlow.js のテンソルにして、推論関数を返す
+function buildKataGoNet(tf, m) {
+  const C = x => tf.tensor4d(x.w, [x.ky, x.kx, x.ic, x.oc]);
+  const M = x => tf.tensor2d(x.w, [x.ic, x.oc]);
+  const V = x => tf.tensor1d(x.w);
+  const BN = x => ({ s: tf.tensor1d(x.s), b: tf.tensor1d(x.b) });
+  const conv1 = C(m.conv1), ginput = M(m.ginput), trunkC = m.trunkC;
+  const blocks = m.blocks.map(b => b.k === 'o'
+    ? { k: 'o', pre: BN(b.pre), pa: b.pa, w1: C(b.w1), mid: BN(b.mid), ma: b.ma, w2: C(b.w2) }
+    : { k: 'g', pre: BN(b.pre), pa: b.pa, w1a: C(b.w1a), w1b: C(b.w1b), gbn: BN(b.gbn), ga: b.ga, w1r: M(b.w1r), w1rC: b.w1r.oc, mid: BN(b.mid), ma: b.ma, w2: C(b.w2) });
+  const tip = BN(m.tip), tipA = m.tipA;
+  const P = m.policy, Q = m.value;
+  const p1 = C(P.p1), g1 = C(P.g1), g1bn = BN(P.g1bn), gpb = M(P.gpb), p1bn = BN(P.p1bn), p2 = C(P.p2), passW = M(P.pass);
+  const p1C = P.p1.oc, polC = P.p2.oc;
+  const v1 = C(Q.v1), v1bn = BN(Q.v1bn), v2 = M(Q.v2), v2b = V(Q.v2b), v3 = M(Q.v3), v3b = V(Q.v3b), sv3 = M(Q.sv3), sv3b = V(Q.sv3b), ownW = C(Q.own);
+
+  const actf = (x, a) => a === 'relu' ? tf.relu(x) : a === 'mish' ? tf.mul(x, tf.tanh(tf.softplus(x))) : x;
+  const bnA = (x, b, a) => actf(tf.add(tf.mul(x, b.s), b.b), a);
+  const cv = (x, w) => tf.conv2d(x, w, 1, 'same');
+  const chanBias = (x, v, c) => tf.add(x, tf.reshape(v, [-1, 1, 1, c]));
+  // 19路では (19-14)*0.1 = 0.5、((19-14)^2)*0.01-0.1 = 0.15
+  const gpool = x => { const mean = tf.mean(x, [1, 2]); return tf.concat([mean, tf.mul(mean, 0.5), tf.max(x, [1, 2])], 1); };
+  const vpool = x => { const mean = tf.mean(x, [1, 2]); return tf.concat([mean, tf.mul(mean, 0.5), tf.mul(mean, 0.15)], 1); };
+
+  function trunk(sp, gl) {
+    let t = chanBias(cv(sp, conv1), tf.matMul(gl, ginput), trunkC);
+    for (const b of blocks) {
+      const a = bnA(t, b.pre, b.pa);
+      let mid;
+      if (b.k === 'o') mid = cv(a, b.w1);
+      else {
+        const g = bnA(cv(a, b.w1b), b.gbn, b.ga);
+        mid = chanBias(cv(a, b.w1a), tf.matMul(gpool(g), b.w1r), b.w1rC);
+      }
+      t = tf.add(t, cv(bnA(mid, b.mid, b.ma), b.w2));
+    }
+    return bnA(t, tip, tipA);
+  }
+  function policy(t) {
+    const g = bnA(cv(t, g1), g1bn, P.g1a);
+    const gp = gpool(g);
+    const p = cv(bnA(chanBias(cv(t, p1), tf.matMul(gp, gpb), p1C), p1bn, P.p1a), p2);
+    const board = tf.reshape(polC > 1 ? tf.slice(p, [0, 0, 0, 0], [-1, -1, -1, 1]) : p, [-1, NN_PTS]);
+    const pass = tf.matMul(gp, passW);
+    return tf.concat([board, polC > 1 ? tf.slice(pass, [0, 0], [-1, 1]) : pass], 1); // [B, 362]
+  }
+
+  const inputs = (sp, gl, B) => [tf.tensor4d(sp, [B, N, N, NN_SP]), tf.tensor2d(gl, [B, NN_GL])];
+
+  return {
+    name: m.name,
+    // 着手の確率（ロジット）だけ。打ち切り用に軽くしてある。
+    async policyBatch(sp, gl, B) {
+      const out = tf.tidy(() => { const [s, g] = inputs(sp, gl, B); return policy(trunk(s, g)); });
+      const d = await out.data(); out.dispose();
+      return d;
+    },
+    // 1局面の全部：着手確率・勝率・目数・地の予想（すべて手番側から見た値）
+    async evalOne(sp, gl) {
+      const outs = tf.tidy(() => {
+        const [s, g] = inputs(sp, gl, 1);
+        const t = trunk(s, g);
+        const v = bnA(cv(t, v1), v1bn, Q.v1a);
+        const h = actf(tf.add(tf.matMul(vpool(v), v2), v2b), Q.v2a);
+        return [policy(t), tf.add(tf.matMul(h, v3), v3b), tf.add(tf.matMul(h, sv3), sv3b), tf.tanh(cv(v, ownW))];
+      });
+      const [pol, val, sc, own] = await Promise.all(outs.map(o => o.data()));
+      outs.forEach(o => o.dispose());
+      const mx = Math.max(val[0], val[1], val[2]);
+      const ew = Math.exp(val[0] - mx), el = Math.exp(val[1] - mx), en = Math.exp(val[2] - mx);
+      const noRes = en / (ew + el + en);
+      return { policy: pol, win: ew / (ew + el + en), lead: sc[sc.length >= 3 ? 2 : 0] * m.post.lead * (1 - noRes), own };
+    },
+  };
+}
+
+// 盤面 → ネットの入力（22枚の特徴面＋19個の全体入力）。シチョウと確定地の面は省略。
+const nnLibs = new Uint8Array(SIZE);
+function fillNNInputs(g, pla, hist, komi, sp, so, gl, go) {
+  sp.fill(0, so, so + NN_PTS * NN_SP);
+  gl.fill(0, go, go + NN_GL);
+  const b = g.b, opp = 3 - pla;
+  g.libMap(nnLibs);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const p = pt(x, y), o = so + (y * N + x) * NN_SP, v = b[p];
+    sp[o] = 1;
+    if (v === pla) sp[o + 1] = 1; else if (v === opp) sp[o + 2] = 1; else continue;
+    const l = nnLibs[p];
+    if (l >= 1 && l <= 3) sp[o + 2 + l] = 1;
+  }
+  if (g.ko >= 0) sp[so + (py(g.ko) * N + px(g.ko)) * NN_SP + 6] = 1;
+  for (let i = 0; i < 5 && i < hist.length; i++) {
+    const mv = hist[hist.length - 1 - i];
+    if (mv.c !== (i % 2 === 0 ? opp : pla)) break;
+    if (mv.p < 0) gl[go + i] = 1;
+    else sp[so + (py(mv.p) * N + px(mv.p)) * NN_SP + 9 + i] = 1;
+  }
+  const selfKomi = pla === WHITE ? komi : -komi;
+  gl[go + 5] = selfKomi / 20;
+  if (hist.length && hist[hist.length - 1].p < 0) gl[go + 14] = 1;
+  // 中国ルール（地＋石）のコミの偶奇の入力。19路は点の数が奇数。
+  const kf = Math.floor((selfKomi - 1) / 2) * 2 + 1;
+  const d = Math.min(2, Math.max(0, selfKomi - kf));
+  gl[go + 18] = d < 0.5 ? d : d < 1.5 ? 1 - d : d - 2;
+}
+</script>
+
+<script id="nn-worker-src" type="text/plain">
+// ネット用Worker：モデルの読み込み、1局面の評価、ネットで打ち切り
+let tf = null, net = null, backend = '', chain = Promise.resolve();
+const stopped = new Set();
+
+self.onmessage = e => {
+  const m = e.data;
+  if (m.type === 'stop') { stopped.add(m.runId); return; }
+  chain = chain.then(() => handle(m)).catch(err => {
+    postMessage({ type: 'error', id: m.id, stage: m.type, message: String((err && err.message) || err) });
+  });
+};
+
+async function handle(m) {
+  if (m.type === 'init') return init(m);
+  if (m.type === 'eval') return evalPosition(m);
+  if (m.type === 'run') return run(m);
+}
+
+async function loadModelBytes(urls) {
+  let lastErr = null;
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      let body = res.body;
+      if (url.endsWith('.gz')) body = body.pipeThrough(new DecompressionStream('gzip'));
+      return new Uint8Array(await new Response(body).arrayBuffer());
+    } catch (e) { lastErr = e; }
+  }
+  throw new Error('モデルを読み込めませんでした: ' + (lastErr && lastErr.message));
+}
+
+async function init(m) {
+  importScripts(...m.scripts);
+  tf = self.tf;
+  if (tf.wasm && tf.wasm.setWasmPaths) tf.wasm.setWasmPaths(m.wasmDir);
+  const parsed = parseKataGoModel(await loadModelBytes(m.modelUrls));
+
+  const sp1 = new Float32Array(NN_PTS * NN_SP), gl1 = new Float32Array(NN_GL);
+  fillNNInputs(new Game(), BLACK, [], KOMI, sp1, 0, gl1, 0);
+  // 使えるバックエンドを順に試す（ネットを組んで1回動けば合格）
+  for (const b of m.backends) {
+    try {
+      if (!(await tf.setBackend(b))) continue;
+      await tf.ready();
+      const candidate = buildKataGoNet(tf, parsed);
+      const r = await candidate.evalOne(sp1, gl1);
+      if (!(r.win > 0.05 && r.win < 0.95)) throw new Error('計算結果がおかしい');
+      net = candidate; backend = b;
+      break;
+    } catch (e) { /* 次のバックエンドへ */ }
+  }
+  if (!net) throw new Error('使えるバックエンドがありません');
+
+  // 速さを測る（打ち切りに使えるかの判断用）
+  const B = backend === 'webgpu' || backend === 'webgl' ? 32 : 8;
+  const sp = new Float32Array(B * NN_PTS * NN_SP), gl = new Float32Array(B * NN_GL);
+  for (let i = 0; i < B; i++) fillNNInputs(new Game(), BLACK, [], KOMI, sp, i * NN_PTS * NN_SP, gl, i * NN_GL);
+  await net.policyBatch(sp, gl, B);
+  const t0 = performance.now();
+  await net.policyBatch(sp, gl, B);
+  await net.policyBatch(sp, gl, B);
+  const evalsPerSec = (2 * B) / ((performance.now() - t0) / 1000);
+  postMessage({ type: 'ready', backend, name: net.name, batch: B, evalsPerSec });
+}
+
+function toBlackPerspective(r, toMove) {
+  const own = new Float32Array(NN_PTS);
+  const s = toMove === BLACK ? 1 : -1;
+  for (let i = 0; i < NN_PTS; i++) own[i] = s * r.own[i];
+  return { policy: r.policy, winBlack: toMove === BLACK ? r.win : 1 - r.win, leadBlack: s * r.lead, own };
+}
+
+async function evalPosition(m) {
+  const g = new Game(new Int8Array(m.board)); g.ko = m.ko;
+  const sp = new Float32Array(NN_PTS * NN_SP), gl = new Float32Array(NN_GL);
+  fillNNInputs(g, m.toMove, m.hist, KOMI, sp, 0, gl, 0);
+  const r = toBlackPerspective(await net.evalOne(sp, gl), m.toMove);
+  postMessage({ type: 'eval', id: m.id, ...r });
+}
+
+// ネットの確率に従って1手選ぶ（-1はパス）
+function pickMove(g, c, lg, off, temp, pr) {
+  let mx = -Infinity;
+  for (let i = 0; i <= NN_PTS; i++) {
+    let v = lg[off + i] / temp;
+    if (i < NN_PTS) { const p = pt(i % N, (i / N) | 0); if (g.b[p] !== EMPTY || p === g.ko) v = -Infinity; }
+    pr[i] = v; if (v > mx) mx = v;
+  }
+  let tot = 0;
+  for (let i = 0; i <= NN_PTS; i++) { pr[i] = pr[i] === -Infinity ? 0 : Math.exp(pr[i] - mx); tot += pr[i]; }
+  for (let tries = 0; tries < 30 && tot > 0; tries++) {
+    let r = Math.random() * tot, i = 0;
+    for (; i < NN_PTS; i++) { r -= pr[i]; if (r <= 0) break; }
+    if (i >= NN_PTS) { g.pass(); return -1; }
+    const p = pt(i % N, (i / N) | 0);
+    if (g.play(p, c)) return p;
+    tot -= pr[i]; pr[i] = 0; // 自殺手など
+  }
+  return g.randomMove(c);
+}
+
+async function run(m) {
+  const base = new Game(new Int8Array(m.board)); base.ko = m.ko;
+  const B = m.batch, cap = m.nnMoves, temp = m.temp;
+  const sp = new Float32Array(B * NN_PTS * NN_SP), gl = new Float32Array(B * NN_GL);
+  const pr = new Float64Array(NN_PTS + 1);
+  const newSlot = demo => { const g = new Game(base.b); g.ko = base.ko; return { g, c: m.toMove, hist: m.hist.slice(-5), passes: 0, n: 0, demo }; };
+  const slots = [];
+  for (let i = 0; i < B; i++) slots.push(newSlot(i === 0));
+
+  let games = 0, bw = 0, sum = 0, own = new Int32Array(SIZE), last = Date.now(), evals = 0;
+  const send = done => {
+    postMessage({ type: 'progress', runId: m.runId, games, bw, sum, own, evals, done }, [own.buffer]);
+    games = 0; bw = 0; sum = 0; evals = 0; own = new Int32Array(SIZE); last = Date.now();
+  };
+  // ネットが打ち終えた（両者パス or 上限手数）局は、簡易AIで最後まで打って数える。
+  // デモ対局には、この数えるための詰めの手は見せない。
+  const finish = s => {
+    playout(s.g, s.c, null);
+    const sc = areaScore(s.g.b, own) - KOMI;
+    games++; if (sc > 0) bw++; sum += sc;
+    if (s.demo) postMessage({ type: 'demo', runId: m.runId, moves: [], done: true, score: sc });
+  };
+
+  while (!stopped.has(m.runId) && Date.now() < m.until) {
+    for (let i = 0; i < B; i++) fillNNInputs(slots[i].g, slots[i].c, slots[i].hist, KOMI, sp, i * NN_PTS * NN_SP, gl, i * NN_GL);
+    const lg = await net.policyBatch(sp, gl, B);
+    evals += B;
+    if (stopped.has(m.runId)) break;
+    for (let i = 0; i < B; i++) {
+      const s = slots[i];
+      const p = pickMove(s.g, s.c, lg, i * (NN_PTS + 1), temp, pr);
+      if (s.demo) postMessage({ type: 'demo', runId: m.runId, moves: [p] });
+      s.hist.push({ p, c: s.c }); if (s.hist.length > 5) s.hist.shift();
+      s.passes = p < 0 ? s.passes + 1 : 0;
+      s.c = 3 - s.c; s.n++;
+      if (s.passes >= 2 || s.n >= cap) { finish(s); slots[i] = newSlot(false); }
+    }
+    if (Date.now() - last > 300) send(false);
+  }
+  send(true);
+}
+</script>
+
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
@@ -251,6 +601,95 @@ const $ = id => document.getElementById(id);
 let game, moves, phase, hover = -1;
 let demoGame = null, demoTimer = null, view = '20';
 let workers = [], sim = null, simTimer = null;
+let demoQueue = [], demoFinal = null, demoColor = BLACK, gameToken = 0;
+
+// ---------- KataGoのネット（別Workerで動かす） ----------
+const CDN = 'https://cdn.jsdelivr.net/npm/';
+const MODEL_FILE = 'g170-b6c96-s175395328-d26788732.bin.gz';
+const NN_CONFIG = {
+  scripts: [
+    CDN + '@tensorflow/tfjs@4.22.0/dist/tf.min.js',
+    CDN + '@tensorflow/tfjs-backend-webgpu@4.22.0/dist/tf-backend-webgpu.min.js',
+    CDN + '@tensorflow/tfjs-backend-wasm@4.22.0/dist/tf-backend-wasm.min.js',
+  ],
+  wasmDir: CDN + '@tensorflow/tfjs-backend-wasm@4.22.0/dist/',
+  backends: ['webgpu', 'webgl', 'wasm', 'cpu'],
+  // サーバー経由ならリポジトリ内のモデル、ファイルを直接開いたときはKataGo本家のモデルをCDNから
+  modelUrls: [
+    ...(location.protocol.startsWith('http') ? [new URL('models/' + MODEL_FILE, location.href).href] : []),
+    'https://cdn.jsdelivr.net/gh/lightvector/KataGo@master/cpp/tests/models/' + MODEL_FILE,
+  ],
+};
+const NN_GAMES_TARGET = 40;   // 1分で最低これくらいの局数を打ち切りたい
+const nn = { worker: null, ready: false, failed: false, pending: new Map(), nextId: 1, nnMoves: 0, batch: 8 };
+let runCounter = 0;
+
+function setAIStatus(t) { $('aiStatus').textContent = t; }
+
+function initNN() {
+  const src = ['engine', 'nn-src', 'nn-worker-src'].map(id => document.getElementById(id).textContent).join('\n');
+  nn.worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+  nn.worker.onmessage = e => {
+    const d = e.data;
+    if (d.type === 'ready') {
+      nn.ready = true; nn.batch = d.batch;
+      // 1分で NN_GAMES_TARGET 局打てるよう、ネットが打つ手数の上限を決める（足りない分は簡易AIで最後まで）
+      const m = Math.floor(d.evalsPerSec * SIM_MS / 1000 / NN_GAMES_TARGET);
+      nn.nnMoves = m >= 20 ? Math.min(400, m) : 0;
+      const how = nn.nnMoves >= 400 ? '続きもネットが打ちます' : nn.nnMoves ? `続きはネットが${nn.nnMoves}手まで打ちます` : '遅いので続きは簡易AIが打ちます';
+      setAIStatus(`AI: KataGoネット（${d.backend}、${Math.round(d.evalsPerSec)}局面/秒）。${how}`);
+    } else if (d.type === 'error') {
+      if (d.stage === 'init') {
+        nn.failed = true;
+        setAIStatus('AI: ネットを読み込めませんでした（' + d.message + '）。簡易AIで続けます');
+      } else if (nn.pending.has(d.id)) { nn.pending.get(d.id).reject(new Error(d.message)); nn.pending.delete(d.id); }
+    } else if (d.type === 'eval') {
+      const p = nn.pending.get(d.id);
+      if (p) { nn.pending.delete(d.id); p.resolve(d); }
+    } else if (d.type === 'progress') {
+      if (!sim || sim.runId !== d.runId || phase !== 'sim') return;
+      sim.games += d.games; sim.bw += d.bw; sim.sum += d.sum; sim.evals += d.evals;
+      for (let k = 0; k < SIZE; k++) sim.own[k] += d.own[k];
+      if (d.done) finishSim();
+    } else if (d.type === 'demo') {
+      if (!sim || sim.runId !== d.runId) return;
+      demoQueue.push(...d.moves);
+      if (d.done) demoFinal = d.score;
+    }
+  };
+  setAIStatus('AI: KataGoネットを読み込み中…');
+  nn.worker.postMessage({ type: 'init', ...NN_CONFIG });
+}
+
+function nnEval(board, ko, toMove, hist) {
+  const id = nn.nextId++;
+  return new Promise((resolve, reject) => {
+    nn.pending.set(id, { resolve, reject });
+    nn.worker.postMessage({ type: 'eval', id, board, ko, toMove, hist });
+  });
+}
+const recentHist = () => moves.slice(-5).map(m => ({ p: m.p, c: m.c }));
+
+// ネットの確率から1手選ぶ（CPUの布石用。温度を下げて良い手を選びやすく）
+function choosePolicyMove(g, c, logits, temp) {
+  const cand = [];
+  for (let i = 0; i < N * N; i++) {
+    const p = pt(i % N, (i / N) | 0);
+    if (g.b[p] !== EMPTY || p === g.ko) continue;
+    cand.push([p, logits[i] / temp]);
+  }
+  const mx = Math.max(...cand.map(c => c[1]));
+  cand.forEach(c => { c[1] = Math.exp(c[1] - mx); });
+  for (let tries = 0; tries < 20; tries++) {
+    const tot = cand.reduce((a, c) => a + c[1], 0);
+    let r = Math.random() * tot, k = 0;
+    for (; k < cand.length - 1; k++) { r -= cand[k][1]; if (r <= 0) break; }
+    const t = new Game(g.b); t.ko = g.ko;
+    if (t.play(cand[k][0], c)) return cand[k][0];
+    cand[k][1] = 0;
+  }
+  return -1;
+}
 
 // ---------- CPU（白）の着手選び：布石っぽさを点数化する簡易ルール ----------
 function cpuChoose(g) {
@@ -305,6 +744,7 @@ function cpuChoose(g) {
 // ---------- 進行 ----------
 function reset() {
   stopSim();
+  gameToken++;
   game = new Game(); moves = []; phase = 'human'; hover = -1;
   demoGame = null; view = '20';
   $('sim').hidden = true; $('viewCtl').hidden = true; $('verdict').textContent = '';
@@ -331,8 +771,18 @@ function humanPlay(p) {
   setTimeout(cpuPlay, 450);
 }
 
-function cpuPlay() {
-  const p = cpuChoose(game);
+async function cpuPlay() {
+  const token = gameToken;
+  let p = -1;
+  if (nn.ready) {
+    try {
+      const r = await nnEval(game.b, game.ko, WHITE, recentHist());
+      if (token !== gameToken) return;
+      p = choosePolicyMove(game, WHITE, r.policy, 0.5);
+    } catch (e) { p = -1; }
+  }
+  if (token !== gameToken) return;
+  if (p < 0) p = cpuChoose(game);
   if (p >= 0) { game.play(p, WHITE); moves.push({ p, c: WHITE }); } else game.pass();
   updateCounts(); draw();
   if (moves.length >= MOVES_EACH * 2) { startSim(); return; }
@@ -346,7 +796,23 @@ function startSim() {
   setStatus('20手打ち終わりました。続きはAIが打ちます。');
   $('sim').hidden = false; $('viewCtl').hidden = false; $('skip').hidden = false;
   $('simLabel').textContent = 'AIが打ち切り中'; $('sDemo').textContent = '-';
-  sim = { start: Date.now(), until: Date.now() + SIM_MS, games: 0, bw: 0, sum: 0, own: new Float64Array(SIZE), finished: 0 };
+  sim = { start: Date.now(), until: Date.now() + SIM_MS, games: 0, bw: 0, sum: 0, own: new Float64Array(SIZE), finished: 0,
+          evals: 0, est: null, runId: ++runCounter, useNN: nn.ready && nn.nnMoves > 0 };
+  $('sEst').textContent = nn.ready ? '計算中…' : '-';
+  if (nn.ready) {
+    const runId = sim.runId;
+    nnEval(game.b, game.ko, BLACK, recentHist()).then(r => {
+      if (!sim || sim.runId !== runId) return;
+      sim.est = r; updateSimUI(); draw();
+    }).catch(() => {});
+  }
+  simTimer = setInterval(updateSimUI, 150);
+  if (sim.useNN) {
+    nn.worker.postMessage({ type: 'run', runId: sim.runId, board: game.b, ko: game.ko, toMove: BLACK, hist: recentHist(),
+      until: sim.until, batch: nn.batch, nnMoves: nn.nnMoves, temp: 0.8 });
+    startDemoStream();
+    return;
+  }
 
   const src = document.getElementById('engine').textContent + '\n' + document.getElementById('worker-src').textContent;
   const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
@@ -363,7 +829,6 @@ function startSim() {
     w.postMessage({ board: game.b, ko: game.ko, toMove: BLACK, until: sim.until });
     workers.push(w);
   }
-  simTimer = setInterval(updateSimUI, 150);
   startDemo();
 }
 
@@ -373,6 +838,10 @@ function updateSimUI() {
   $('barFill').style.width = (el / SIM_MS * 100) + '%';
   $('timeLeft').textContent = phase === 'sim' ? `残り ${Math.ceil((SIM_MS - el) / 1000)} 秒` : '完了';
   $('sGames').textContent = sim.games.toLocaleString();
+  if (sim.est) {
+    const e = sim.est;
+    $('sEst').textContent = `黒 ${(e.winBlack * 100).toFixed(1)}%（${e.leadBlack >= 0 ? '黒' : '白'} +${Math.abs(e.leadBlack).toFixed(1)}目）`;
+  }
   if (sim.games) {
     const wr = sim.bw / sim.games, m = sim.sum / sim.games;
     $('bWin').style.width = Math.max(8, Math.min(92, wr * 100)) + '%';
@@ -387,12 +856,13 @@ function finishSim() {
   if (phase !== 'sim') return;
   phase = 'done';
   workers.forEach(w => w.terminate()); workers = [];
+  if (sim.useNN) nn.worker.postMessage({ type: 'stop', runId: sim.runId });
   clearInterval(simTimer); simTimer = null;
   updateSimUI();
   $('skip').hidden = true;
   $('simLabel').textContent = '打ち切り結果';
-  const wr = sim.games ? sim.bw / sim.games : 0.5;
-  setStatus(`${sim.games.toLocaleString()}局打ち切りました。`);
+  const wr = sim.games ? sim.bw / sim.games : sim.est ? sim.est.winBlack : 0.5;
+  setStatus(sim.games ? `${sim.games.toLocaleString()}局打ち切りました。` : '打ち切りが間に合わなかったので、AIの見立てで判定しました。');
   $('verdict').textContent = wr > 0.5 ? `あなた（黒）の勝ち！ 勝率 ${(wr * 100).toFixed(1)}%`
     : wr < 0.5 ? `CPU（白）の勝ち。黒の勝率 ${(wr * 100).toFixed(1)}%` : '引き分け（勝率ちょうど50%）';
   draw();
@@ -400,6 +870,7 @@ function finishSim() {
 
 function stopSim() {
   workers.forEach(w => w.terminate()); workers = [];
+  if (sim && sim.useNN && phase === 'sim') nn.worker.postMessage({ type: 'stop', runId: sim.runId });
   clearInterval(simTimer); simTimer = null;
   clearInterval(demoTimer); demoTimer = null;
   sim = null;
@@ -427,6 +898,25 @@ function startDemo() {
       $('sDemo').textContent = finalScore > 0 ? `黒 +${finalScore.toFixed(1)}目` : `白 +${(-finalScore).toFixed(1)}目`;
     }
   }, 40);
+}
+
+// ネットで打ち切る1局目を、届いた手から順に見せる
+function startDemoStream() {
+  demoGame = new Game(game.b); demoGame.ko = game.ko; demoGame.last = -1;
+  demoQueue = []; demoFinal = null; demoColor = BLACK;
+  setView('demo');
+  demoTimer = setInterval(() => {
+    for (let k = 0; k < 2 && demoQueue.length; k++) {
+      const p = demoQueue.shift();
+      if (p >= 0) { demoGame.play(p, demoColor); demoGame.last = p; } else demoGame.pass();
+      demoColor = 3 - demoColor;
+    }
+    if (view === 'demo') draw();
+    if (demoFinal !== null && !demoQueue.length) {
+      clearInterval(demoTimer); demoTimer = null;
+      $('sDemo').textContent = demoFinal > 0 ? `黒 +${demoFinal.toFixed(1)}目` : `白 +${(-demoFinal).toFixed(1)}目`;
+    }
+  }, 60);
 }
 
 function setView(v) {
@@ -638,9 +1128,10 @@ function draw() {
   if (marker.visible) marker.position.set(wx(last) + jitter(last, 1), STONE_TOP + 0.01, wz(last) + jitter(last, 2));
 
   let ob = 0, ow = 0;
-  if ($('showOwn').checked && sim && sim.games) {
+  // 地の予想：ネットの見立てがあればそれ、なければ打ち切り結果の平均
+  if ($('showOwn').checked && sim && (sim.est || sim.games)) {
     for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-      const p = pt(x, y), o = sim.own[p] / sim.games, v = b[p];
+      const p = pt(x, y), o = sim.est ? sim.est.own[y * N + x] : sim.own[p] / sim.games, v = b[p];
       if (Math.abs(o) < 0.04) continue;
       const owner = o > 0 ? BLACK : WHITE;
       if (v === owner) continue;
@@ -702,8 +1193,10 @@ $('vDemo').onclick = () => setView('demo');
 $('showOwn').onchange = draw;
 $('camReset').onclick = resetCamera;
 
+initNN();
+
 // 動作確認用
-window.igo = { humanPlay, pt, get state() { return { phase, moves, game, sim, view }; } };
+window.igo = { humanPlay, pt, nn, get state() { return { phase, moves, game, sim, view }; } };
 
 reset();
 </script>
