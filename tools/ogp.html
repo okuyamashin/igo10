@@ -1,0 +1,43 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:1200px;height:630px;overflow:hidden}
+body{background:linear-gradient(135deg,#1b1d24,#2a2d38);font-family:"Hiragino Sans","Hiragino Kaku Gothic ProN",sans-serif;color:#f3efe6;position:relative}
+#board{position:absolute;left:40px;top:35px}
+.txt{position:absolute;left:640px;top:0;width:520px;height:630px;display:flex;flex-direction:column;justify-content:center}
+h1{font-size:104px;margin:0;font-weight:800;letter-spacing:2px;white-space:nowrap;line-height:1.05}
+h1 span{color:#e9b04a}
+.sub{font-size:38px;margin-top:28px;font-weight:700;line-height:1.45}
+.sub b{color:#6f9cff}.sub i{font-style:normal;color:#ff6b5f}
+.note{font-size:24px;margin-top:26px;color:#b9b4aa;line-height:1.5}
+.url{font-size:22px;margin-top:34px;color:#8d8a84;font-family:Menlo,monospace}
+</style></head><body>
+<svg id="board" width="560" height="560"></svg>
+<div class="txt">
+<h1><span>10</span>手囲碁</h1>
+<div class="sub">あなたが<b>10手</b>打てば、<br>AIが<i>100局</i>打ち切る。</div>
+<div class="note">黒の勝率で勝ち負けが決まる、<br>ブラウザだけで動く新しい囲碁。</div>
+<div class="url">okuyamashin.github.io/igo10</div>
+</div>
+<script>
+const N=19,S=560,m=26,st=(S-2*m)/(N-1),ns="http://www.w3.org/2000/svg",svg=document.getElementById('board');
+const el=(t,a)=>{const e=document.createElementNS(ns,t);for(const k in a)e.setAttribute(k,a[k]);svg.appendChild(e);return e};
+el('rect',{x:0,y:0,width:S,height:S,rx:10,fill:'#d9b26a'});
+for(let i=0;i<N;i++){const p=m+i*st;el('line',{x1:m,y1:p,x2:S-m,y2:p,stroke:'#5a4220','stroke-width':1.2});el('line',{x1:p,y1:m,x2:p,y2:S-m,stroke:'#5a4220','stroke-width':1.2});}
+for(const a of[3,9,15])for(const b of[3,9,15])el('circle',{cx:m+a*st,cy:m+b*st,r:3.5,fill:'#5a4220'});
+const B=[[3,3],[15,15],[2,9],[9,9],[13,2],[16,10],[6,15],[9,3],[4,12],[12,13]];
+const W=[[15,3],[3,15],[16,13],[13,16],[5,2],[2,6],[10,16],[16,6],[7,6],[11,10]];
+let seed=7;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+const occ=new Set([...B,...W].map(([x,y])=>x+','+y));
+const lerp=(a,b,u)=>a.map((v,i)=>Math.round(v+(b[i]-v)*u));
+const CB=[0x1f,0x5f,0xd6],CM=[0x8e,0x8a,0x84],CW=[0xd6,0x31,0x2b];
+for(let x=0;x<N;x++)for(let y=0;y<N;y++){if(occ.has(x+','+y))continue;
+ let f=0,g=0;for(const[a,b]of B){const d=(a-x)**2+(b-y)**2;f+=Math.exp(-d/9);g+=Math.exp(-d/30)}
+ for(const[a,b]of W){const d=(a-x)**2+(b-y)**2;f-=Math.exp(-d/9);g+=Math.exp(-d/30)}
+ f+=(rnd()-.5)*.5;const t=1/(1+Math.exp(-3*f));const u=Math.sqrt(Math.abs(t-.5)*2);
+ const c=lerp(CM,t>=.5?CB:CW,u);const fight=Math.min(1,Math.max(0,1-Math.abs(f)*1.1+rnd()*.3));
+ el('rect',{x:m+x*st-st*.42,y:m+y*st-st*.42,width:st*.84,height:st*.84,rx:3,fill:`rgb(${c})`,opacity:(.25+.6*(1-fight*.6)).toFixed(2)});}
+const stone=(x,y,n,black)=>{const cx=m+x*st,cy=m+y*st;
+ el('circle',{cx:cx+1.5,cy:cy+2,r:st*.48,fill:'rgba(0,0,0,.35)'});
+ el('circle',{cx,cy,r:st*.48,fill:black?'#151515':'#f7f5f0',stroke:black?'#000':'#9c968a','stroke-width':1});
+ const t=el('text',{x:cx,y:cy+st*.17,'text-anchor':'middle','font-size':n>9?st*.42:st*.5,'font-weight':700,fill:black?'#fff':'#111','font-family':'Helvetica,Arial'});t.textContent=n;};
+B.forEach(([x,y],i)=>stone(x,y,2*i+1,1));W.forEach(([x,y],i)=>stone(x,y,2*i+2,0));
+</script></body></html>
