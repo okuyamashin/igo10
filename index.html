@@ -95,7 +95,7 @@
     </div>
     <div id="mixLegend" class="legend" hidden>
       <span>黒が残った</span><i></i><span>白が残った</span>
-      <p class="note">濃いほど、多くの局で石が残っていた点です。灰色は黒白半々。</p>
+      <p class="note">色は終局時に残っていた石（灰色は黒白半々）。濃さは、その点の石が取られた局の多さで、この盤の中で比べています。濃いほど激戦区、薄いほど戦いにならなかった場所です。</p>
     </div>
     <div id="effectPanel" hidden>
       <p class="note" id="effNote">空の盤に20個の石をランダムな順番で置いていき、置くたびにネットの評価がどれだけ動いたかをその石の取り分にして、順番を変えて平均しました（シャープレイ値）。数字はその石の持ち主にとっての勝率と目数の得で、全部足すと局面全体の差になります。盤の四角は、その石で黒寄り（黒い四角）・白寄り（白い四角）になった場所です。盤の石か下の一覧をクリックして選びます。</p>
@@ -107,7 +107,7 @@
       <button id="restart">最初から</button>
       <button id="camReset">視点を戻す</button>
     </div>
-    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>「100局の合成」では、最初の20手を番号つきで、その他の石は終局時に残っていた割合を濃さ（最大90%）、黒石だったか白石だったかを色（青＝黒、赤＝白）で重ねて表示します。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
+    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>「100局の合成」では、最初の20手を番号つきで、その他の点は、終局時に残っていた石が黒か白かを色（青＝黒、赤＝白）、石が取られた局の多さを濃さで表示します。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
   </aside>
 </main>
 
@@ -171,6 +171,7 @@ class Game {
       if (b[r] === o && this.libs(r, 1) === 0) {
         captured += this.gn; capPt = r;
         for (let k = 0; k < this.gn; k++) b[this.grp[k]] = EMPTY;
+        if (this.capt) for (let k = 0; k < this.gn; k++) this.capt[this.grp[k]] = 1;   // 取られた点の記録（合成表示用）
       }
     }
     if (captured === 0 && this.libs(p, 1) === 0) { b[p] = EMPTY; return false; } // 自殺手
@@ -259,15 +260,17 @@ self.onmessage = function (e) {
   const base = new Game(new Int8Array(d.board));
   base.ko = d.ko;
   const g = new Game(base.b);
-  let games = 0, bw = 0, sum = 0, own = new Int32Array(SIZE), stB = new Int32Array(SIZE), stW = new Int32Array(SIZE);
+  let games = 0, bw = 0, sum = 0, own = new Int32Array(SIZE), stB = new Int32Array(SIZE), stW = new Int32Array(SIZE), cap = new Int32Array(SIZE);
+  g.capt = new Uint8Array(SIZE);
   let total = 0, lastSend = Date.now();
   const send = done => {
-    postMessage({ games, bw, sum, own, stB, stW, done }, [own.buffer, stB.buffer, stW.buffer]);
-    games = 0; bw = 0; sum = 0; own = new Int32Array(SIZE); stB = new Int32Array(SIZE); stW = new Int32Array(SIZE);
+    postMessage({ games, bw, sum, own, stB, stW, cap, done }, [own.buffer, stB.buffer, stW.buffer, cap.buffer]);
+    games = 0; bw = 0; sum = 0; own = new Int32Array(SIZE); stB = new Int32Array(SIZE); stW = new Int32Array(SIZE); cap = new Int32Array(SIZE);
   };
   while (total < d.maxGames && Date.now() < d.until) {
-    g.b.set(base.b); g.ko = base.ko;
+    g.b.set(base.b); g.ko = base.ko; g.capt.fill(0);
     playout(g, d.toMove, null);
+    for (let p = 0; p < SIZE; p++) cap[p] += g.capt[p];
     const s = areaScore(g.b, own) - KOMI;
     for (let p = 0; p < SIZE; p++) { if (g.b[p] === BLACK) stB[p]++; else if (g.b[p] === WHITE) stW[p]++; }
     games++; total++; if (s > 0) bw++; sum += s;
@@ -650,7 +653,7 @@ async function run(m) {
   const B = m.batch, cap = m.nnMoves, temp = m.temp;
   const sp = new Float32Array(B * NN_PTS * NN_SP), gl = new Float32Array(B * NN_GL);
   const pr = new Float64Array(NN_PTS + 1);
-  const newSlot = demo => { const g = new Game(base.b); g.ko = base.ko; return { g, c: m.toMove, hist: m.hist.slice(-5), passes: 0, n: 0, demo }; };
+  const newSlot = demo => { const g = new Game(base.b); g.ko = base.ko; g.capt = new Uint8Array(SIZE); return { g, c: m.toMove, hist: m.hist.slice(-5), passes: 0, n: 0, demo }; };
   // 打つ局数は m.maxGames まで（1局目がデモ対局）。打ち終えた枠には次の局を入れる。
   const slots = [];
   let started = 0;
@@ -658,22 +661,25 @@ async function run(m) {
   while (slots.length < B) slots.push(null);
 
   let games = 0, bw = 0, sum = 0, last = Date.now(), evals = 0;
-  let own = new Int32Array(SIZE), stB = new Int32Array(SIZE), stW = new Int32Array(SIZE);
+  let own = new Int32Array(SIZE), stB = new Int32Array(SIZE), stW = new Int32Array(SIZE), capN = new Int32Array(SIZE);
   const send = done => {
-    postMessage({ type: 'progress', runId: m.runId, games, bw, sum, own, stB, stW, evals, done }, [own.buffer, stB.buffer, stW.buffer]);
+    postMessage({ type: 'progress', runId: m.runId, games, bw, sum, own, stB, stW, cap: capN, evals, done }, [own.buffer, stB.buffer, stW.buffer, capN.buffer]);
     games = 0; bw = 0; sum = 0; evals = 0; last = Date.now();
-    own = new Int32Array(SIZE); stB = new Int32Array(SIZE); stW = new Int32Array(SIZE);
+    own = new Int32Array(SIZE); stB = new Int32Array(SIZE); stW = new Int32Array(SIZE); capN = new Int32Array(SIZE);
   };
   // ネットが打ち終えた（両者パス or 上限手数）局は、簡易AIで最後まで打って数える。
   // 合成表示用に「ネットが打ち終えた時点にあって、数え終わっても取られずに残った石」を数える。
   // デモ対局には、この数えるための詰めの手は見せない。
   const finish = s => {
-    const before = s.g.b.slice();
+    const before = s.g.b.slice(), capt = s.g.capt;
+    s.g.capt = null;   // 数えるための詰めで打って取られた石は数えない
     playout(s.g, s.c, null);
     const sc = areaScore(s.g.b, own) - KOMI;
     for (let p = 0; p < SIZE; p++) {
       const v = before[p];
       if (v === s.g.b[p]) { if (v === BLACK) stB[p]++; else if (v === WHITE) stW[p]++; }
+      else if (v === BLACK || v === WHITE) capt[p] = 1;   // 死に石として詰めで取られた
+      capN[p] += capt[p];
     }
     games++; if (sc > 0) bw++; sum += sc;
     if (s.demo) postMessage({ type: 'demo', runId: m.runId, moves: [], done: true, score: sc });
@@ -933,7 +939,7 @@ function startSim() {
   $('sim').hidden = false; $('viewCtl').hidden = false; $('skip').hidden = false;
   $('simLabel').textContent = 'AIが打ち切り中'; $('sDemo').textContent = '-';
   sim = { start: Date.now(), until: Date.now() + SIM_MAX_MS, games: 0, bw: 0, sum: 0, own: new Float64Array(SIZE),
-          stB: new Int32Array(SIZE), stW: new Int32Array(SIZE), finished: 0,
+          stB: new Int32Array(SIZE), stW: new Int32Array(SIZE), cap: new Int32Array(SIZE), finished: 0,
           evals: 0, est: null, runId: ++runCounter, useNN: nn.ready && nn.nnMoves > 0 };
   $('sEst').textContent = nn.ready ? '計算中…' : '-';
   $('vEff').hidden = !nn.ready;
@@ -1021,7 +1027,7 @@ function selectEffect(i) {
 }
 
 function addStats(d) {
-  for (let k = 0; k < SIZE; k++) { sim.own[k] += d.own[k]; sim.stB[k] += d.stB[k]; sim.stW[k] += d.stW[k]; }
+  for (let k = 0; k < SIZE; k++) { sim.own[k] += d.own[k]; sim.stB[k] += d.stB[k]; sim.stW[k] += d.stW[k]; sim.cap[k] += d.cap[k]; }
 }
 
 function updateSimUI() {
@@ -1069,11 +1075,11 @@ function stopSim() {
 
 // ---------- デモ対局（1局をゆっくり見せる） ----------
 function startDemo() {
-  const g = new Game(game.b); g.ko = game.ko;
+  const g = new Game(game.b); g.ko = game.ko; g.capt = new Uint8Array(SIZE);
   const rec = [];
   playout(g, BLACK, rec);
   // デモ対局も100局のうちの1局として数える
-  const d = { own: new Int32Array(SIZE), stB: new Int32Array(SIZE), stW: new Int32Array(SIZE) };
+  const d = { own: new Int32Array(SIZE), stB: new Int32Array(SIZE), stW: new Int32Array(SIZE), cap: g.capt };
   const finalScore = areaScore(g.b, d.own) - KOMI;
   for (let p = 0; p < SIZE; p++) { if (g.b[p] === BLACK) d.stB[p]++; else if (g.b[p] === WHITE) d.stW[p]++; }
   sim.games++; if (finalScore > 0) sim.bw++; sim.sum += finalScore;
@@ -1277,7 +1283,7 @@ for (let i = 0; i < MOVES_EACH * 2; i++) {
 }
 
 // 100局の合成：終局時に石が残っていた割合を透明度、黒白の比を色で表す（点ごとに1つ、使うときに作る）
-const MIX_MAX_OPACITY = 0.9;
+const MIX_MAX_OPACITY = 0.92, MIX_MIN_OPACITY = 0.18;
 const mixPool = new Map();
 // 色は 黒だけ＝青、半々＝灰、白だけ＝赤（sRGBで混ぜる）。半々に近い差も見えるよう、偏りは平方根で強調する
 const MIX_B = [0x1f, 0x5f, 0xd6], MIX_MID = [0x8e, 0x8a, 0x84], MIX_W = [0xd6, 0x31, 0x2b];
@@ -1321,16 +1327,22 @@ function draw() {
   const g = view === 'demo' && demoGame ? demoGame : game;
   const b = g.b;
 
-  // 合成表示：最初の20手の石はそのまま、それ以外の点は残っていた割合で薄く
+  // 合成表示：最初の20手の石はそのまま。それ以外の点は、色＝残った石が黒か白か、濃さ＝石が取られた局の割合（激戦区ほど濃い）
   mixPool.forEach(m => { m.visible = false; });
   if (view === 'mix' && sim && sim.games) {
+    // 石が取られた局の割合は盤全体で似た値になりやすいので、この盤の中で比べる（下から10%の点〜上から5%の点を薄い〜濃いに）
+    const fr = [];
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { const p = pt(x, y); if (b[p] === EMPTY) fr.push(sim.cap[p]); }
+    fr.sort((a, c) => a - c);
+    const lo = fr[Math.floor(fr.length * 0.1)] || 0, hi = Math.max(lo + 1, fr[Math.floor(fr.length * 0.95)] || 0);
     for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
       const p = pt(x, y);
       if (b[p] !== EMPTY) continue;
-      const nb = sim.stB[p], nw = sim.stW[p], f = (nb + nw) / sim.games;
-      if (f < 0.01) continue;
+      const nb = sim.stB[p], nw = sim.stW[p];
+      if (nb + nw < 1) continue;
+      const fight = Math.max(0, Math.min(1, (sim.cap[p] - lo) / (hi - lo)));
       const m = mixStone(p);
-      m.material.opacity = MIX_MAX_OPACITY * f;
+      m.material.opacity = MIX_MIN_OPACITY + (MIX_MAX_OPACITY - MIX_MIN_OPACITY) * fight;
       const t = nb / (nb + nw), u = Math.sqrt(Math.abs(t - 0.5) * 2), end = t >= 0.5 ? MIX_B : MIX_W;
       const c = i => (MIX_MID[i] + (end[i] - MIX_MID[i]) * u) / 255;
       m.material.color.setRGB(c(0), c(1), c(2), THREE.SRGBColorSpace);
