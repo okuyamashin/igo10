@@ -23,6 +23,8 @@
   main { display:flex; gap:24px; padding:24px; max-width:1100px; margin:0 auto; align-items:flex-start; flex-wrap:wrap; }
   .board-wrap { flex: 1 1 560px; min-width:300px; max-width:720px; aspect-ratio: 1 / 0.9; border-radius:10px; overflow:hidden; }
   .board-wrap canvas { display:block; cursor:pointer; touch-action:none; }
+  .board-wrap { position:relative; }
+  .coordtip { position:absolute; pointer-events:none; background:rgba(20,20,20,.82); color:#fff; font:600 13px/1.2 system-ui,sans-serif; padding:4px 8px; border-radius:6px; white-space:nowrap; z-index:2; }
   .ai-data { flex: 1 1 100%; }
   .ai-data .box { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; }
   .ai-data h2 { font-size:15px; margin:0 0 4px; display:flex; align-items:center; gap:12px; }
@@ -1548,11 +1550,28 @@ el.addEventListener('pointerup', e => {
   }
   downAt = null;
 });
+// カーソル位置の座標（R3など）を盤の上に小さく表示する。AIとの会話用
+const coordTip = document.createElement('div');
+coordTip.className = 'coordtip'; coordTip.hidden = true;
+$('boardWrap').appendChild(coordTip);
+function showCoord(e, p) {
+  if (p < 0) { coordTip.hidden = true; return; }
+  const i = moves.findIndex(m => m.p === p && game.b[p] !== EMPTY);
+  let t = coord(p);
+  if (i >= 0) t += `（${moves[i].c === BLACK ? '黒' : '白'} ${i + 1}手目）`;
+  coordTip.textContent = t; coordTip.hidden = false;
+  const r = $('boardWrap').getBoundingClientRect();
+  let x = e.clientX - r.left + 14, y = e.clientY - r.top + 14;
+  if (x + coordTip.offsetWidth > r.width - 4) x = e.clientX - r.left - coordTip.offsetWidth - 10;
+  if (y + coordTip.offsetHeight > r.height - 4) y = e.clientY - r.top - coordTip.offsetHeight - 10;
+  coordTip.style.left = x + 'px'; coordTip.style.top = y + 'px';
+}
 el.addEventListener('pointermove', e => {
   const p = e.buttons ? -1 : eventPoint(e);
+  showCoord(e, p);
   if (p !== hover) { hover = p; draw(); }
 });
-el.addEventListener('pointerleave', () => { hover = -1; draw(); });
+el.addEventListener('pointerleave', () => { hover = -1; coordTip.hidden = true; draw(); });
 
 $('restart').onclick = reset;
 $('skip').onclick = () => { if (sim) sim.until = Date.now(); finishSim(); };
