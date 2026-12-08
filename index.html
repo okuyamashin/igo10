@@ -20,6 +20,9 @@
   .count b { font-size:20px; font-variant-numeric: tabular-nums; }
   .dot { display:inline-block; width:12px; height:12px; border-radius:50%; vertical-align:-1px; margin-right:4px; }
   .dot.b { background:#1a1a1a; } .dot.w { background:#fff; border:1px solid #999; }
+  .legend { margin-top:10px; display:flex; flex-wrap:wrap; align-items:center; gap:8px; font-size:12px; color:var(--muted); }
+  .legend i { flex:1; min-width:80px; height:10px; border-radius:5px; background:linear-gradient(90deg, #1f5fd6, #406cbe 25%, #8e8a84, #c14b45 75%, #d6312b); }
+  .legend .note { flex-basis:100%; margin:0; }
   .meter { margin-top:12px; }
   .meter .label b { color:var(--ink); font-size:13px; }
   .mbar { position:relative; height:12px; border-radius:6px; overflow:hidden; border:1px solid #bbb; background:#fff; }
@@ -90,6 +93,10 @@
       <button id="vEff">石の効果</button>
       <label><input type="checkbox" id="showOwn"> 地の予想</label>
     </div>
+    <div id="mixLegend" class="legend" hidden>
+      <span>黒が残った</span><i></i><span>白が残った</span>
+      <p class="note">濃いほど、多くの局で石が残っていた点です。灰色は黒白半々。</p>
+    </div>
     <div id="effectPanel" hidden>
       <p class="note" id="effNote">空の盤に20個の石をランダムな順番で置いていき、置くたびにネットの評価がどれだけ動いたかをその石の取り分にして、順番を変えて平均しました（シャープレイ値）。数字はその石の持ち主にとっての勝率と目数の得で、全部足すと局面全体の差になります。盤の四角は、その石で黒寄り（黒い四角）・白寄り（白い四角）になった場所です。盤の石か下の一覧をクリックして選びます。</p>
       <div class="efflist" id="effList"></div>
@@ -100,7 +107,7 @@
       <button id="restart">最初から</button>
       <button id="camReset">視点を戻す</button>
     </div>
-    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>「100局の合成」では、最初の20手を番号つきで、その他の石は終局時に残っていた割合を濃さ（最大70%）、黒白の比を色で重ねて表示します。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
+    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>「100局の合成」では、最初の20手を番号つきで、その他の石は終局時に残っていた割合を濃さ（最大90%）、黒石だったか白石だったかを色（青＝黒、赤＝白）で重ねて表示します。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
   </aside>
 </main>
 
@@ -1113,6 +1120,7 @@ function setView(v) {
   $('v20').classList.toggle('on', v === '20');
   $('vDemo').classList.toggle('on', v === 'demo');
   $('vMix').classList.toggle('on', v === 'mix');
+  $('mixLegend').hidden = v !== 'mix';
   $('vEff').classList.toggle('on', v === 'effect');
   $('effectPanel').hidden = v !== 'effect';
   if (v === 'effect') {
@@ -1269,9 +1277,10 @@ for (let i = 0; i < MOVES_EACH * 2; i++) {
 }
 
 // 100局の合成：終局時に石が残っていた割合を透明度、黒白の比を色で表す（点ごとに1つ、使うときに作る）
-const MIX_MAX_OPACITY = 0.7;
+const MIX_MAX_OPACITY = 0.9;
 const mixPool = new Map();
-const MIX_B = [0x14, 0x14, 0x14], MIX_W = [0xf6, 0xf3, 0xec];   // 見た目で均等になるようsRGBで混ぜる
+// 色は 黒だけ＝青、半々＝灰、白だけ＝赤（sRGBで混ぜる）。半々に近い差も見えるよう、偏りは平方根で強調する
+const MIX_B = [0x1f, 0x5f, 0xd6], MIX_MID = [0x8e, 0x8a, 0x84], MIX_W = [0xd6, 0x31, 0x2b];
 function mixStone(p) {
   let m = mixPool.get(p);
   if (!m) {
@@ -1322,7 +1331,8 @@ function draw() {
       if (f < 0.01) continue;
       const m = mixStone(p);
       m.material.opacity = MIX_MAX_OPACITY * f;
-      const t = nb / (nb + nw), c = i => (MIX_W[i] + (MIX_B[i] - MIX_W[i]) * t) / 255;
+      const t = nb / (nb + nw), u = Math.sqrt(Math.abs(t - 0.5) * 2), end = t >= 0.5 ? MIX_B : MIX_W;
+      const c = i => (MIX_MID[i] + (end[i] - MIX_MID[i]) * u) / 255;
       m.material.color.setRGB(c(0), c(1), c(2), THREE.SRGBColorSpace);
       m.visible = true;
     }
