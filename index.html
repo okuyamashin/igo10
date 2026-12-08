@@ -35,6 +35,11 @@
   button:hover { background:#f6f0e4; }
   button.on { background:var(--ink); color:#fff; border-color:var(--ink); }
   button[hidden], [hidden] { display:none !important; }
+  .efflist { display:grid; grid-template-columns: 1fr 1fr; gap:4px 6px; margin-top:8px; }
+  .efflist button { font-size:12px; padding:4px 7px; display:flex; gap:6px; align-items:center; font-variant-numeric: tabular-nums; }
+  .efflist button .n { width:1.6em; text-align:right; }
+  .efflist button .v { margin-left:auto; }
+  .efflist button.on { background:#efe2c8; color:var(--ink); border-color:var(--ink); }
   label { font-size:13px; display:flex; align-items:center; gap:6px; cursor:pointer; }
   .note { font-size:12px; color:var(--muted); margin-top:10px; line-height:1.6; }
 </style>
@@ -73,7 +78,12 @@
       <button id="v20" class="on">20手の局面</button>
       <button id="vDemo">デモ対局</button>
       <button id="vMix">100局の合成</button>
+      <button id="vEff">石の効果</button>
       <label><input type="checkbox" id="showOwn"> 地の予想</label>
+    </div>
+    <div id="effectPanel" hidden>
+      <p class="note" id="effNote">20手の局面から石を1つだけ取り除いてネットに評価させ、元の局面と比べます。数字はその石の持ち主にとっての勝率と目数の得。盤の四角は、その石があることで黒寄り（黒い四角）・白寄り（白い四角）になった場所です。盤の石か下の一覧をクリックして選びます。</p>
+      <div class="efflist" id="effList"></div>
     </div>
 
     <div class="controls">
@@ -620,7 +630,7 @@ const $ = id => document.getElementById(id);
 let game, moves, phase, hover = -1;
 let demoGame = null, demoTimer = null, view = '20';
 let workers = [], sim = null, simTimer = null;
-let demoQueue = [], demoFinal = null, demoColor = BLACK, gameToken = 0;
+let demoQueue = [], demoFinal = null, demoColor = BLACK, gameToken = 0, effSel = -1;
 
 // ---------- KataGoのネット（別Workerで動かす） ----------
 const CDN = 'https://cdn.jsdelivr.net/npm/';
@@ -764,7 +774,7 @@ function reset() {
   stopSim();
   gameToken++;
   game = new Game(); moves = []; phase = 'human'; hover = -1;
-  demoGame = null; view = '20';
+  demoGame = null; view = '20'; effSel = -1;
   $('sim').hidden = true; $('viewCtl').hidden = true; $('verdict').textContent = '';
   $('showOwn').checked = false;
   setView('20');
@@ -818,12 +828,15 @@ function startSim() {
           stB: new Int32Array(SIZE), stW: new Int32Array(SIZE), finished: 0,
           evals: 0, est: null, runId: ++runCounter, useNN: nn.ready && nn.nnMoves > 0 };
   $('sEst').textContent = nn.ready ? '計算中…' : '-';
+  $('vEff').hidden = !nn.ready;
   if (nn.ready) {
     const runId = sim.runId;
-    nnEval(game.b, game.ko, BLACK, recentHist()).then(r => {
+    const baseP = nnEval(game.b, game.ko, BLACK, recentHist());
+    baseP.then(r => {
       if (!sim || sim.runId !== runId) return;
       sim.est = r; updateSimUI(); draw();
     }).catch(() => {});
+    computeEffects(baseP, runId);   // 打ち切りより先に評価が回るよう、runより前に頼む
   }
   simTimer = setInterval(updateSimUI, 150);
   if (sim.useNN) {
@@ -850,6 +863,49 @@ function startSim() {
     workers.push(w);
   }
   startDemo();
+}
+
+// ---------- 石の効果：1つ取り除いた局面とのネットの評価の差 ----------
+function computeEffects(baseP, runId) {
+  const hist = recentHist();
+  const jobs = moves.map(m => {
+    if (game.b[m.p] !== m.c) return Promise.resolve(null);   // もう取られている石
+    const b = game.b.slice(); b[m.p] = EMPTY;
+    return nnEval(b, -1, BLACK, hist.filter(h => h.p !== m.p));
+  });
+  Promise.all([baseP, ...jobs]).then(([base, ...rs]) => {
+    if (!sim || sim.runId !== runId) return;
+    sim.effects = rs.map((r, i) => {
+      if (!r) return null;
+      const s = moves[i].c === BLACK ? 1 : -1, own = new Float32Array(N * N);
+      for (let k = 0; k < N * N; k++) own[k] = base.own[k] - r.own[k];   // 黒から見た差
+      return { win: s * (base.winBlack - r.winBlack), lead: s * (base.leadBlack - r.leadBlack), own };
+    });
+    renderEffects();
+    if (view === 'effect') draw();
+  }).catch(() => { $('effList').textContent = '計算できませんでした。'; });
+}
+
+const signed = (v, d) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(d);
+function renderEffects() {
+  const list = $('effList');
+  list.textContent = '';
+  if (!sim || !sim.effects) { list.textContent = '計算中…'; return; }
+  moves.forEach((m, i) => {
+    const e = sim.effects[i], bt = document.createElement('button');
+    bt.innerHTML = `<span class="n">${i + 1}</span><span class="dot ${m.c === BLACK ? 'b' : 'w'}"></span>` +
+      `<span class="v">${e ? `${signed(e.win * 100, 1)}% ${signed(e.lead, 1)}目` : '取られた'}</span>`;
+    bt.classList.toggle('on', i === effSel);
+    bt.disabled = !e;
+    bt.onclick = () => selectEffect(i);
+    list.appendChild(bt);
+  });
+}
+function selectEffect(i) {
+  if (!sim || !sim.effects || !sim.effects[i]) return;
+  effSel = i;
+  renderEffects();
+  draw();
 }
 
 function addStats(d) {
@@ -952,6 +1008,12 @@ function setView(v) {
   $('v20').classList.toggle('on', v === '20');
   $('vDemo').classList.toggle('on', v === 'demo');
   $('vMix').classList.toggle('on', v === 'mix');
+  $('vEff').classList.toggle('on', v === 'effect');
+  $('effectPanel').hidden = v !== 'effect';
+  if (v === 'effect') {
+    if (effSel < 0 && sim && sim.effects) effSel = sim.effects.findIndex(e => e);
+    renderEffects();
+  }
   draw();
 }
 
@@ -1183,19 +1245,23 @@ function draw() {
     mesh.visible = true;
   });
 
-  const last = view === 'demo' && demoGame ? demoGame.last : -1;
+  const last = view === 'demo' && demoGame ? demoGame.last : view === 'effect' && effSel >= 0 ? moves[effSel].p : -1;
+  marker.scale.setScalar(view === 'effect' ? 2.1 : 1);   // 効果を見ている石は石の縁を囲む
   marker.visible = last >= 0 && b[last] !== EMPTY;
   if (marker.visible) marker.position.set(wx(last) + jitter(last, 1), STONE_TOP + 0.01, wz(last) + jitter(last, 2));
 
   let ob = 0, ow = 0;
   // 地の予想：ネットの見立てがあればそれ、なければ打ち切り結果の平均
-  if ($('showOwn').checked && sim && (sim.est || sim.games)) {
+  // 石の効果を見ているときは、その石があるかないかの地の予想の差
+  const eff = view === 'effect' && sim && sim.effects && effSel >= 0 ? sim.effects[effSel] : null;
+  if (eff || ($('showOwn').checked && sim && (sim.est || sim.games))) {
     for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-      const p = pt(x, y), o = sim.est ? sim.est.own[y * N + x] : sim.own[p] / sim.games, v = b[p];
-      if (Math.abs(o) < 0.04) continue;
+      const p = pt(x, y), v = b[p];
+      const o = eff ? eff.own[y * N + x] : sim.est ? sim.est.own[y * N + x] : sim.own[p] / sim.games;
+      if (Math.abs(o) < (eff ? 0.03 : 0.04)) continue;
       const owner = o > 0 ? BLACK : WHITE;
-      if (v === owner) continue;
-      const a = Math.min(1, Math.abs(o) * 2.5), s = 0.2 + 0.4 * a;
+      if (v === owner || (eff && v !== EMPTY)) continue;   // 石の効果では石の番号を隠さない
+      const a = Math.min(1, Math.abs(o) * (eff ? 2 : 2.5)), s = 0.2 + (eff ? 0.55 : 0.4) * a;
       const yPos = v === EMPTY ? 0.02 : STONE_TOP + 0.02;
       if (owner === BLACK) setInst(ownBlack, ob++, wx(p), yPos, wz(p), s);
       else setInst(ownWhite, ow++, wx(p), yPos, wz(p), s);
@@ -1236,7 +1302,8 @@ el.addEventListener('pointerdown', e => { downAt = { x: e.clientX, y: e.clientY 
 el.addEventListener('pointerup', e => {
   if (downAt && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) < 6) {
     const p = eventPoint(e);
-    if (p >= 0) humanPlay(p);
+    if (p >= 0 && phase === 'human') humanPlay(p);
+    else if (p >= 0 && view === 'effect') { const i = moves.findIndex(m => m.p === p); if (i >= 0) selectEffect(i); }
   }
   downAt = null;
 });
@@ -1251,6 +1318,7 @@ $('skip').onclick = () => { if (sim) sim.until = Date.now(); finishSim(); };
 $('v20').onclick = () => setView('20');
 $('vDemo').onclick = () => setView('demo');
 $('vMix').onclick = () => setView('mix');
+$('vEff').onclick = () => setView('effect');
 $('showOwn').onchange = draw;
 $('camReset').onclick = resetCamera;
 
