@@ -20,6 +20,11 @@
   .count b { font-size:20px; font-variant-numeric: tabular-nums; }
   .dot { display:inline-block; width:12px; height:12px; border-radius:50%; vertical-align:-1px; margin-right:4px; }
   .dot.b { background:#1a1a1a; } .dot.w { background:#fff; border:1px solid #999; }
+  .meter { margin-top:12px; }
+  .meter .label b { color:var(--ink); font-size:13px; }
+  .mbar { position:relative; height:12px; border-radius:6px; overflow:hidden; border:1px solid #bbb; background:#fff; }
+  #mFill { height:100%; width:50%; background:#1d1d1d; transition: width .5s ease; }
+  .mbar .mid { position:absolute; left:50%; top:-1px; bottom:-1px; width:1px; background:#c0392b; opacity:.6; }
   #sim { margin-top:18px; border-top:1px solid var(--line); padding-top:14px; }
   .label { font-size:12px; color:var(--muted); margin-bottom:4px; display:flex; justify-content:space-between; }
   .bar { height:6px; background:#ece4d6; border-radius:3px; overflow:hidden; margin-bottom:14px; }
@@ -53,6 +58,10 @@
     <div class="counts">
       <div class="count"><span class="dot b"></span>あなた <b id="cb">0</b>/10</div>
       <div class="count"><span class="dot w"></span>CPU <b id="cw">0</b>/10</div>
+    </div>
+    <div class="meter" id="meter" hidden>
+      <div class="label"><span>形勢（AIの見立て）</span><b id="mText">互角</b></div>
+      <div class="mbar"><div id="mFill"></div><div class="mid"></div></div>
     </div>
     <div id="status"></div>
     <div id="aiStatus" class="note"></div>
@@ -734,6 +743,7 @@ function initNN() {
     const d = e.data;
     if (d.type === 'ready') {
       nn.ready = true; nn.batch = d.batch; nn.evalsPerSec = d.evalsPerSec;
+      if (phase === 'human') updateMeter(BLACK);
       // 1分ほどで SIM_GAMES 局打てるよう、ネットが打つ手数の上限を決める（足りない分は簡易AIで最後まで）
       const m = Math.floor(d.evalsPerSec * SIM_AIM_MS / 1000 / SIM_GAMES);
       nn.nnMoves = m >= 20 ? Math.min(400, m) : 0;
@@ -854,7 +864,22 @@ function reset() {
   setView('20');
   updateCounts();
   setStatus('あなたの番です。好きなところに打ってください。');
+  $('meter').hidden = true;
+  updateMeter(BLACK);
   draw();
+}
+
+// ---------- 形勢メーター：今の局面を実際の手番で評価した黒の勝率だけを出す ----------
+function setMeter(winBlack) {
+  $('meter').hidden = false;
+  $('mFill').style.width = (winBlack * 100) + '%';
+  $('mText').textContent = winBlack > 0.8 ? 'あなたが有利' : winBlack > 0.6 ? 'あなたがやや有利'
+    : winBlack >= 0.4 ? '互角' : winBlack >= 0.2 ? 'あなたがやや不利' : 'あなたが不利';
+}
+function updateMeter(toMove) {
+  if (!nn.ready) return;
+  const token = gameToken;
+  nnEval(game.b, game.ko, toMove, recentHist()).then(r => { if (token === gameToken) setMeter(r.winBlack); }).catch(() => {});
 }
 
 function updateCounts() {
@@ -880,6 +905,7 @@ async function cpuPlay() {
     try {
       const r = await nnEval(game.b, game.ko, WHITE, recentHist());
       if (token !== gameToken) return;
+      setMeter(r.winBlack);   // あなたが打った直後の形勢（白番）
       p = choosePolicyMove(game, WHITE, r.policy, 0.5);
     } catch (e) { p = -1; }
   }
@@ -888,6 +914,7 @@ async function cpuPlay() {
   if (p >= 0) { game.play(p, WHITE); moves.push({ p, c: WHITE }); } else game.pass();
   updateCounts(); draw();
   if (moves.length >= MOVES_EACH * 2) { startSim(); return; }
+  updateMeter(BLACK);   // CPUが打った直後の形勢（黒番）
   phase = 'human';
   setStatus(`あなたの番です（${moves.filter(m => m.c === BLACK).length + 1}手目 / 10）`);
 }
@@ -907,7 +934,7 @@ function startSim() {
     const runId = sim.runId;
     nnEval(game.b, game.ko, BLACK, recentHist()).then(r => {
       if (!sim || sim.runId !== runId) return;
-      sim.est = r; updateSimUI(); draw();
+      sim.est = r; setMeter(r.winBlack); updateSimUI(); draw();
     }).catch(() => {});
     computeEffects(runId);   // 打ち切りより先に計算が回るよう、runより前に頼む
   }
