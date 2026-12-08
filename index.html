@@ -11,6 +11,10 @@
   main { display:flex; gap:24px; padding:24px; max-width:1100px; margin:0 auto; align-items:flex-start; flex-wrap:wrap; }
   .board-wrap { flex: 1 1 560px; min-width:300px; max-width:720px; aspect-ratio: 1 / 0.9; border-radius:10px; overflow:hidden; }
   .board-wrap canvas { display:block; cursor:pointer; touch-action:none; }
+  .ai-data { flex: 1 1 100%; }
+  .ai-data .box { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; }
+  .ai-data h2 { font-size:15px; margin:0 0 4px; display:flex; align-items:center; gap:12px; }
+  .ai-data pre { margin:10px 0 0; font: 12px/1.5 ui-monospace, "SFMono-Regular", Menlo, monospace; white-space:pre-wrap; word-break:break-all; color:#3a332a; }
   aside { flex: 1 1 300px; max-width:380px; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:20px; }
   h1 { margin:0 0 6px; font-size:24px; letter-spacing:.05em; }
   .rule { margin:0 0 16px; font-size:13px; line-height:1.7; color:var(--muted); }
@@ -109,6 +113,15 @@
     </div>
     <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>「100局の合成」では、最初の20手を番号つきで、その他の点は、終局時に残っていた石が黒か白かを色（青＝黒、赤＝白）、石が取られた局の多さを濃さで表示します。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
   </aside>
+
+<!-- ブラウザのAIアシスタント（サイドパネル）に読ませるための対局データ。ページ本文として読まれるよう main の中に置く -->
+<section class="ai-data" id="aiData">
+  <div class="box">
+    <h2>対局データ（AIアシスタント向け） <button id="copyData">コピー</button></h2>
+    <p class="note" style="margin:0">ブラウザのサイドパネルのAIアシスタントに、このページを読ませて結果について質問できます。チャットに貼り付けるときは「コピー」を使ってください。</p>
+    <pre id="aiDataText"></pre>
+  </div>
+</section>
 </main>
 
 <!-- 盤面ロジック。メインスレッドとWorkerで共有する -->
@@ -725,7 +738,7 @@ const $ = id => document.getElementById(id);
 let game, moves, phase, hover = -1;
 let demoGame = null, demoTimer = null, view = '20';
 let workers = [], sim = null, simTimer = null;
-let demoQueue = [], demoFinal = null, demoColor = BLACK, gameToken = 0, effSel = -1;
+let demoQueue = [], demoFinal = null, demoColor = BLACK, gameToken = 0, effSel = -1, meterLog = [];
 
 // ---------- KataGoのネット（別Workerで動かす） ----------
 const CDN = 'https://cdn.jsdelivr.net/npm/';
@@ -870,7 +883,7 @@ function cpuChoose(g) {
 function reset() {
   stopSim();
   gameToken++;
-  game = new Game(); moves = []; phase = 'human'; hover = -1;
+  game = new Game(); moves = []; phase = 'human'; hover = -1; meterLog = [];
   demoGame = null; view = '20'; effSel = -1;
   $('sim').hidden = true; $('viewCtl').hidden = true; $('verdict').textContent = '';
   $('showOwn').checked = false;
@@ -882,8 +895,94 @@ function reset() {
   draw();
 }
 
+// ---------- AIアシスタント向けの対局データ（ページ下部のテキスト） ----------
+const COLS = 'ABCDEFGHJKLMNOPQRST';   // 囲碁の座標（Iは使わない）。行は下から1〜19
+const coord = p => COLS[px(p)] + (N - py(p));
+const sgfc = p => String.fromCharCode(97 + px(p)) + String.fromCharCode(97 + py(p));
+const pct = v => (v * 100).toFixed(1) + '%';
+const mg = v => (v >= 0 ? '黒+' : '白+') + Math.abs(v).toFixed(1) + '目';
+// 19×19の文字の盤。cell(p, x, y) が1文字を返す
+function textGrid(cell) {
+  let t = '    ' + COLS.split('').join(' ') + '\n';
+  for (let y = 0; y < N; y++) {
+    let row = String(N - y).padStart(2) + '  ';
+    for (let x = 0; x < N; x++) row += cell(pt(x, y), x, y) + ' ';
+    t += row + String(N - y).padStart(2) + '\n';
+  }
+  return t;
+}
+let aiDataTimer = null;
+function renderAIData() {   // 頻繁に呼ばれるので、まとめて少し後に描く
+  if (aiDataTimer) return;
+  aiDataTimer = setTimeout(() => { aiDataTimer = null; $('aiDataText').textContent = buildAIData(); }, 300);
+}
+function buildAIData() {
+  const L = [];
+  L.push('# 10手囲碁 対局データ');
+  L.push('ルール: 19路盤。黒（人間）と白（CPU）が10手ずつ打ち、その先はAIがデモ対局を含めて100局打ち切って、黒の勝率で勝敗を決める。コミ6.5、中国ルール（石＋地）。');
+  L.push('座標: 列は左からA〜T（Iは使わない）、行は下から1〜19。勝率と目数はすべて黒から見た値。');
+  L.push('AI: KataGoの小さなネット（g170-b6c96）。読み（探索）なしでネットの直感だけを使う。');
+  L.push('');
+  L.push(`## 進行: ${phase === 'human' || phase === 'cpu' ? `${moves.length}手目まで（対局中）` : phase === 'sim' ? '20手打ち終え、打ち切り中' : '終了'}`);
+  if (meterLog[0]) L.push(`0手目（空の盤）: 黒の勝率 ${pct(meterLog[0].win)}、${mg(meterLog[0].lead)}`);
+  moves.forEach((m, i) => {
+    const e = meterLog[i + 1];
+    L.push(`${i + 1}. ${m.c === BLACK ? '黒' : '白'} ${coord(m.p)}` + (e ? `  → 黒の勝率 ${pct(e.win)}、${mg(e.lead)}` : ''));
+  });
+  if (moves.length) L.push('SGF: (;GM[1]FF[4]SZ[19]KM[6.5]RU[Chinese]PB[あなた]PW[CPU]' + moves.map(m => `;${m.c === BLACK ? 'B' : 'W'}[${sgfc(m.p)}]`).join('') + ')');
+  L.push('');
+  L.push('## 現在の盤面（X=黒、O=白、.=空点）');
+  L.push(textGrid(p => game.b[p] === BLACK ? 'X' : game.b[p] === WHITE ? 'O' : '.'));
+  if (!sim) return L.join('\n');
+
+  L.push('## 判定');
+  if (sim.est) L.push(`20手後のAIの見立て: 黒の勝率 ${pct(sim.est.winBlack)}、${mg(sim.est.leadBlack)}`);
+  L.push(`打ち切り: ${sim.games} / ${SIM_GAMES}局` + (sim.games ? `、黒の勝ち ${sim.bw}局（勝率 ${pct(sim.bw / sim.games)}）、平均 ${mg(sim.sum / sim.games)}` : ''));
+  if (demoFinal !== null) L.push(`デモ対局の結果: ${mg(demoFinal)}`);
+  if (phase === 'done') L.push('結果: ' + $('verdict').textContent);
+  L.push('');
+
+  if (sim.est) {
+    L.push('## 地の予想（20手後のAIの見立て。X/O=黒/白の石、B/W=黒/白の地になりそう、b/w=やや黒/白寄り、.=どちらとも言えない）');
+    L.push(textGrid((p, x, y) => {
+      if (game.b[p] === BLACK) return 'X'; if (game.b[p] === WHITE) return 'O';
+      const o = sim.est.own[y * N + x];
+      return o > 0.6 ? 'B' : o > 0.2 ? 'b' : o < -0.6 ? 'W' : o < -0.2 ? 'w' : '.';
+    }));
+  }
+  if (sim.effects) {
+    const t = sim.effectTotals;
+    L.push('## 石の効果（シャープレイ値。空の盤に石をランダムな順で置き、評価の変化を各石の取り分として平均したもの。値はその石の持ち主から見た得）');
+    let sb = 0, sw = 0;
+    moves.forEach((m, i) => {
+      const e = sim.effects[i];
+      if (!e) { L.push(`${i + 1}. ${m.c === BLACK ? '黒' : '白'} ${coord(m.p)}: 取られた`); return; }
+      if (m.c === BLACK) sb += e.lead; else sw += e.lead;
+      L.push(`${i + 1}. ${m.c === BLACK ? '黒' : '白'} ${coord(m.p)}: ${e.lead >= 0 ? '+' : ''}${e.lead.toFixed(1)}目、勝率 ${e.win >= 0 ? '+' : ''}${(e.win * 100).toFixed(1)}%`);
+    });
+    L.push(`合計: 黒の石 ${sb.toFixed(1)}目、白の石 ${sw.toFixed(1)}目。空の盤（${mg(t.empty.lead)}）→ 20手の局面（${mg(t.full.lead)}）の変化と一致（評価は直前の手の情報なし、${t.perms}通りの順番の平均）。`);
+    L.push('');
+  }
+  if (sim.games) {
+    L.push(`## 100局の合成（${sim.games}局分）`);
+    L.push('終局時に残っていた石（X/O=最初の20手の石、B/W=ほぼ黒/白が残った(75%以上)、b/w=やや黒/白、-=半々、.=ほとんど石が残らなかった）');
+    L.push(textGrid(p => {
+      if (game.b[p] === BLACK) return 'X'; if (game.b[p] === WHITE) return 'O';
+      const nb = sim.stB[p], nw = sim.stW[p];
+      if ((nb + nw) / sim.games < 0.1) return '.';
+      const t = nb / (nb + nw);
+      return t >= 0.75 ? 'B' : t >= 0.55 ? 'b' : t <= 0.25 ? 'W' : t <= 0.45 ? 'w' : '-';
+    }));
+    L.push('激戦度（その点の石が取られた局の割合。0=0〜10%未満、1=10〜20%未満 … 9=90%以上。X/O=最初の20手の石）');
+    L.push(textGrid(p => game.b[p] === BLACK ? 'X' : game.b[p] === WHITE ? 'O' : String(Math.min(9, Math.floor(sim.cap[p] / sim.games * 10)))));
+  }
+  return L.join('\n');
+}
+
 // ---------- 形勢メーター：今の局面を実際の手番で評価した黒の勝率だけを出す ----------
-function setMeter(winBlack) {
+function setMeter(winBlack, lead) {
+  meterLog[moves.length] = { win: winBlack, lead };   // 何手目の後の形勢か
+  renderAIData();
   $('meter').hidden = false;
   $('mFill').style.width = (winBlack * 100) + '%';
   $('mText').textContent = winBlack > 0.8 ? 'あなたが有利' : winBlack > 0.6 ? 'あなたがやや有利'
@@ -892,10 +991,11 @@ function setMeter(winBlack) {
 function updateMeter(toMove) {
   if (!nn.ready) return;
   const token = gameToken;
-  nnEval(game.b, game.ko, toMove, recentHist()).then(r => { if (token === gameToken) setMeter(r.winBlack); }).catch(() => {});
+  nnEval(game.b, game.ko, toMove, recentHist()).then(r => { if (token === gameToken) setMeter(r.winBlack, r.leadBlack); }).catch(() => {});
 }
 
 function updateCounts() {
+  renderAIData();
   $('cb').textContent = moves.filter(m => m.c === BLACK).length;
   $('cw').textContent = moves.filter(m => m.c === WHITE).length;
 }
@@ -918,7 +1018,7 @@ async function cpuPlay() {
     try {
       const r = await nnEval(game.b, game.ko, WHITE, recentHist());
       if (token !== gameToken) return;
-      setMeter(r.winBlack);   // あなたが打った直後の形勢（白番）
+      setMeter(r.winBlack, r.leadBlack);   // あなたが打った直後の形勢（白番）
       p = choosePolicyMove(game, WHITE, r.policy, 0.5);
     } catch (e) { p = -1; }
   }
@@ -947,7 +1047,7 @@ function startSim() {
     const runId = sim.runId;
     nnEval(game.b, game.ko, BLACK, recentHist()).then(r => {
       if (!sim || sim.runId !== runId) return;
-      sim.est = r; setMeter(r.winBlack); updateSimUI(); draw();
+      sim.est = r; setMeter(r.winBlack, r.leadBlack); updateSimUI(); draw();
     }).catch(() => {});
     computeEffects(runId);   // 打ち切りより先に計算が回るよう、runより前に頼む
   }
@@ -993,6 +1093,7 @@ function computeEffects(runId) {
     });
     sim.effectTotals = { empty: r.empty, full: r.full, perms };
     renderEffects();
+    renderAIData();
     if (view === 'effect') draw();
   }).catch(() => { $('effList').textContent = '計算できませんでした。'; });
 }
@@ -1032,6 +1133,7 @@ function addStats(d) {
 
 function updateSimUI() {
   if (!sim) return;
+  renderAIData();
   $('barFill').style.width = Math.min(100, sim.games / SIM_GAMES * 100) + '%';
   $('timeLeft').textContent = phase === 'sim' ? `${Math.round((Date.now() - sim.start) / 1000)} 秒経過` : '完了';
   $('sGames').textContent = `${sim.games} / ${SIM_GAMES}`;
@@ -1448,6 +1550,9 @@ $('vMix').onclick = () => setView('mix');
 $('vEff').onclick = () => setView('effect');
 $('showOwn').onchange = draw;
 $('camReset').onclick = resetCamera;
+$('copyData').onclick = () => {
+  navigator.clipboard.writeText(buildAIData()).then(() => { $('copyData').textContent = 'コピーしました'; setTimeout(() => { $('copyData').textContent = 'コピー'; }, 1500); });
+};
 
 initNN();
 
