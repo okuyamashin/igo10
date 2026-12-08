@@ -44,7 +44,7 @@
   <div class="board-wrap" id="boardWrap"></div>
   <aside>
     <h1>10手囲碁</h1>
-    <p class="rule">あなた（黒）とCPU（白）が10手ずつ打ちます。その先はAIが1分間、何局も最後まで打ち切り、黒の勝率で勝敗を決めます。コミは6目半です。</p>
+    <p class="rule">あなた（黒）とCPU（白）が10手ずつ打ちます。その先はAIがデモ対局を含めて100局最後まで打ち切り、黒の勝率で勝敗を決めます。コミは6目半です。</p>
     <div class="counts">
       <div class="count"><span class="dot b"></span>あなた <b id="cb">0</b>/10</div>
       <div class="count"><span class="dot w"></span>CPU <b id="cw">0</b>/10</div>
@@ -72,6 +72,7 @@
     <div class="controls" id="viewCtl" hidden>
       <button id="v20" class="on">20手の局面</button>
       <button id="vDemo">デモ対局</button>
+      <button id="vMix">100局の合成</button>
       <label><input type="checkbox" id="showOwn"> 地の予想</label>
     </div>
 
@@ -79,7 +80,7 @@
       <button id="restart">最初から</button>
       <button id="camReset">視点を戻す</button>
     </div>
-    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
+    <p class="note">盤はドラッグで回転、ホイールやピンチで拡大縮小できます。<br>「100局の合成」では、最初の20手を番号つきで、その他の石は終局時に残っていた割合を濃さ（最大70%）、黒白の比を色で重ねて表示します。<br>AIにはKataGoの小さなネット（g170-b6c96）をブラウザ内で使っています。読み（探索）はせず、ネットの直感だけで打ちます。読み込めないときは簡易AI（ほぼランダム）で続けます。</p>
   </aside>
 </main>
 
@@ -231,19 +232,22 @@ self.onmessage = function (e) {
   const base = new Game(new Int8Array(d.board));
   base.ko = d.ko;
   const g = new Game(base.b);
-  let games = 0, bw = 0, sum = 0, own = new Int32Array(SIZE), lastSend = Date.now();
-  while (Date.now() < d.until) {
+  let games = 0, bw = 0, sum = 0, own = new Int32Array(SIZE), stB = new Int32Array(SIZE), stW = new Int32Array(SIZE);
+  let total = 0, lastSend = Date.now();
+  const send = done => {
+    postMessage({ games, bw, sum, own, stB, stW, done }, [own.buffer, stB.buffer, stW.buffer]);
+    games = 0; bw = 0; sum = 0; own = new Int32Array(SIZE); stB = new Int32Array(SIZE); stW = new Int32Array(SIZE);
+  };
+  while (total < d.maxGames && Date.now() < d.until) {
     g.b.set(base.b); g.ko = base.ko;
     playout(g, d.toMove, null);
     const s = areaScore(g.b, own) - KOMI;
-    games++; if (s > 0) bw++; sum += s;
+    for (let p = 0; p < SIZE; p++) { if (g.b[p] === BLACK) stB[p]++; else if (g.b[p] === WHITE) stW[p]++; }
+    games++; total++; if (s > 0) bw++; sum += s;
     const now = Date.now();
-    if (now - lastSend > 200) {
-      postMessage({ games, bw, sum, own }, [own.buffer]);
-      games = 0; bw = 0; sum = 0; own = new Int32Array(SIZE); lastSend = now;
-    }
+    if (now - lastSend > 200) { send(false); lastSend = now; }
   }
-  postMessage({ games, bw, sum, own, done: true }, [own.buffer]);
+  send(true);
 };
 </script>
 
@@ -548,36 +552,48 @@ async function run(m) {
   const sp = new Float32Array(B * NN_PTS * NN_SP), gl = new Float32Array(B * NN_GL);
   const pr = new Float64Array(NN_PTS + 1);
   const newSlot = demo => { const g = new Game(base.b); g.ko = base.ko; return { g, c: m.toMove, hist: m.hist.slice(-5), passes: 0, n: 0, demo }; };
+  // 打つ局数は m.maxGames まで（1局目がデモ対局）。打ち終えた枠には次の局を入れる。
   const slots = [];
-  for (let i = 0; i < B; i++) slots.push(newSlot(i === 0));
+  let started = 0;
+  for (let i = 0; i < B && started < m.maxGames; i++, started++) slots.push(newSlot(i === 0));
+  while (slots.length < B) slots.push(null);
 
-  let games = 0, bw = 0, sum = 0, own = new Int32Array(SIZE), last = Date.now(), evals = 0;
+  let games = 0, bw = 0, sum = 0, last = Date.now(), evals = 0;
+  let own = new Int32Array(SIZE), stB = new Int32Array(SIZE), stW = new Int32Array(SIZE);
   const send = done => {
-    postMessage({ type: 'progress', runId: m.runId, games, bw, sum, own, evals, done }, [own.buffer]);
-    games = 0; bw = 0; sum = 0; evals = 0; own = new Int32Array(SIZE); last = Date.now();
+    postMessage({ type: 'progress', runId: m.runId, games, bw, sum, own, stB, stW, evals, done }, [own.buffer, stB.buffer, stW.buffer]);
+    games = 0; bw = 0; sum = 0; evals = 0; last = Date.now();
+    own = new Int32Array(SIZE); stB = new Int32Array(SIZE); stW = new Int32Array(SIZE);
   };
   // ネットが打ち終えた（両者パス or 上限手数）局は、簡易AIで最後まで打って数える。
+  // 合成表示用に「ネットが打ち終えた時点にあって、数え終わっても取られずに残った石」を数える。
   // デモ対局には、この数えるための詰めの手は見せない。
   const finish = s => {
+    const before = s.g.b.slice();
     playout(s.g, s.c, null);
     const sc = areaScore(s.g.b, own) - KOMI;
+    for (let p = 0; p < SIZE; p++) {
+      const v = before[p];
+      if (v === s.g.b[p]) { if (v === BLACK) stB[p]++; else if (v === WHITE) stW[p]++; }
+    }
     games++; if (sc > 0) bw++; sum += sc;
     if (s.demo) postMessage({ type: 'demo', runId: m.runId, moves: [], done: true, score: sc });
   };
 
-  while (!stopped.has(m.runId) && Date.now() < m.until) {
-    for (let i = 0; i < B; i++) fillNNInputs(slots[i].g, slots[i].c, slots[i].hist, KOMI, sp, i * NN_PTS * NN_SP, gl, i * NN_GL);
+  while (!stopped.has(m.runId) && Date.now() < m.until && slots.some(s => s)) {
+    for (let i = 0; i < B; i++) if (slots[i]) fillNNInputs(slots[i].g, slots[i].c, slots[i].hist, KOMI, sp, i * NN_PTS * NN_SP, gl, i * NN_GL);
     const lg = await net.policyBatch(sp, gl, B);
     evals += B;
     if (stopped.has(m.runId)) break;
     for (let i = 0; i < B; i++) {
       const s = slots[i];
+      if (!s) continue;
       const p = pickMove(s.g, s.c, lg, i * (NN_PTS + 1), temp, pr);
       if (s.demo) postMessage({ type: 'demo', runId: m.runId, moves: [p] });
       s.hist.push({ p, c: s.c }); if (s.hist.length > 5) s.hist.shift();
       s.passes = p < 0 ? s.passes + 1 : 0;
       s.c = 3 - s.c; s.n++;
-      if (s.passes >= 2 || s.n >= cap) { finish(s); slots[i] = newSlot(false); }
+      if (s.passes >= 2 || s.n >= cap) { finish(s); slots[i] = started < m.maxGames ? (started++, newSlot(false)) : null; }
     }
     if (Date.now() - last > 300) send(false);
   }
@@ -595,7 +611,10 @@ async function run(m) {
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-const MOVES_EACH = 10, SIM_MS = 60000;
+const MOVES_EACH = 10;
+const SIM_GAMES = 100;          // 打ち切る局数（デモ対局を含む）
+const SIM_AIM_MS = 60000;       // これくらいの時間で打ち終えたい（ネットが打つ手数の上限を決める目安）
+const SIM_MAX_MS = 180000;      // 遅い端末でもこれで打ち止め
 const $ = id => document.getElementById(id);
 
 let game, moves, phase, hover = -1;
@@ -620,7 +639,6 @@ const NN_CONFIG = {
     'https://cdn.jsdelivr.net/gh/lightvector/KataGo@master/cpp/tests/models/' + MODEL_FILE,
   ],
 };
-const NN_GAMES_TARGET = 40;   // 1分で最低これくらいの局数を打ち切りたい
 const nn = { worker: null, ready: false, failed: false, pending: new Map(), nextId: 1, nnMoves: 0, batch: 8 };
 let runCounter = 0;
 
@@ -633,8 +651,8 @@ function initNN() {
     const d = e.data;
     if (d.type === 'ready') {
       nn.ready = true; nn.batch = d.batch;
-      // 1分で NN_GAMES_TARGET 局打てるよう、ネットが打つ手数の上限を決める（足りない分は簡易AIで最後まで）
-      const m = Math.floor(d.evalsPerSec * SIM_MS / 1000 / NN_GAMES_TARGET);
+      // 1分ほどで SIM_GAMES 局打てるよう、ネットが打つ手数の上限を決める（足りない分は簡易AIで最後まで）
+      const m = Math.floor(d.evalsPerSec * SIM_AIM_MS / 1000 / SIM_GAMES);
       nn.nnMoves = m >= 20 ? Math.min(400, m) : 0;
       const how = nn.nnMoves >= 400 ? '続きもネットが打ちます' : nn.nnMoves ? `続きはネットが${nn.nnMoves}手まで打ちます` : '遅いので続きは簡易AIが打ちます';
       setAIStatus(`AI: KataGoネット（${d.backend}、${Math.round(d.evalsPerSec)}局面/秒）。${how}`);
@@ -649,7 +667,7 @@ function initNN() {
     } else if (d.type === 'progress') {
       if (!sim || sim.runId !== d.runId || phase !== 'sim') return;
       sim.games += d.games; sim.bw += d.bw; sim.sum += d.sum; sim.evals += d.evals;
-      for (let k = 0; k < SIZE; k++) sim.own[k] += d.own[k];
+      addStats(d);
       if (d.done) finishSim();
     } else if (d.type === 'demo') {
       if (!sim || sim.runId !== d.runId) return;
@@ -796,7 +814,8 @@ function startSim() {
   setStatus('20手打ち終わりました。続きはAIが打ちます。');
   $('sim').hidden = false; $('viewCtl').hidden = false; $('skip').hidden = false;
   $('simLabel').textContent = 'AIが打ち切り中'; $('sDemo').textContent = '-';
-  sim = { start: Date.now(), until: Date.now() + SIM_MS, games: 0, bw: 0, sum: 0, own: new Float64Array(SIZE), finished: 0,
+  sim = { start: Date.now(), until: Date.now() + SIM_MAX_MS, games: 0, bw: 0, sum: 0, own: new Float64Array(SIZE),
+          stB: new Int32Array(SIZE), stW: new Int32Array(SIZE), finished: 0,
           evals: 0, est: null, runId: ++runCounter, useNN: nn.ready && nn.nnMoves > 0 };
   $('sEst').textContent = nn.ready ? '計算中…' : '-';
   if (nn.ready) {
@@ -809,7 +828,7 @@ function startSim() {
   simTimer = setInterval(updateSimUI, 150);
   if (sim.useNN) {
     nn.worker.postMessage({ type: 'run', runId: sim.runId, board: game.b, ko: game.ko, toMove: BLACK, hist: recentHist(),
-      until: sim.until, batch: nn.batch, nnMoves: nn.nnMoves, temp: 0.8 });
+      until: sim.until, maxGames: SIM_GAMES, batch: nn.batch, nnMoves: nn.nnMoves, temp: 0.8 });
     startDemoStream();
     return;
   }
@@ -817,27 +836,31 @@ function startSim() {
   const src = document.getElementById('engine').textContent + '\n' + document.getElementById('worker-src').textContent;
   const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
   const n = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 2) - 1));
+  const share = Math.ceil((SIM_GAMES - 1) / n);   // 1局はデモ対局
   for (let i = 0; i < n; i++) {
     const w = new Worker(url);
     w.onmessage = e => {
       const d = e.data;
       if (!sim) return;
       sim.games += d.games; sim.bw += d.bw; sim.sum += d.sum;
-      for (let k = 0; k < SIZE; k++) sim.own[k] += d.own[k];
+      addStats(d);
       if (d.done && ++sim.finished === workers.length) finishSim();
     };
-    w.postMessage({ board: game.b, ko: game.ko, toMove: BLACK, until: sim.until });
+    w.postMessage({ board: game.b, ko: game.ko, toMove: BLACK, until: sim.until, maxGames: Math.min(share, SIM_GAMES - 1 - share * i) });
     workers.push(w);
   }
   startDemo();
 }
 
+function addStats(d) {
+  for (let k = 0; k < SIZE; k++) { sim.own[k] += d.own[k]; sim.stB[k] += d.stB[k]; sim.stW[k] += d.stW[k]; }
+}
+
 function updateSimUI() {
   if (!sim) return;
-  const el = Math.min(SIM_MS, Date.now() - sim.start);
-  $('barFill').style.width = (el / SIM_MS * 100) + '%';
-  $('timeLeft').textContent = phase === 'sim' ? `残り ${Math.ceil((SIM_MS - el) / 1000)} 秒` : '完了';
-  $('sGames').textContent = sim.games.toLocaleString();
+  $('barFill').style.width = Math.min(100, sim.games / SIM_GAMES * 100) + '%';
+  $('timeLeft').textContent = phase === 'sim' ? `${Math.round((Date.now() - sim.start) / 1000)} 秒経過` : '完了';
+  $('sGames').textContent = `${sim.games} / ${SIM_GAMES}`;
   if (sim.est) {
     const e = sim.est;
     $('sEst').textContent = `黒 ${(e.winBlack * 100).toFixed(1)}%（${e.leadBlack >= 0 ? '黒' : '白'} +${Math.abs(e.leadBlack).toFixed(1)}目）`;
@@ -849,7 +872,7 @@ function updateSimUI() {
     $('wWin').textContent = `白 ${((1 - wr) * 100).toFixed(1)}%`;
     $('sMargin').textContent = m >= 0 ? `黒 +${m.toFixed(1)}目` : `白 +${(-m).toFixed(1)}目`;
   }
-  if ($('showOwn').checked) draw();
+  if ($('showOwn').checked || view === 'mix') draw();
 }
 
 function finishSim() {
@@ -881,7 +904,12 @@ function startDemo() {
   const g = new Game(game.b); g.ko = game.ko;
   const rec = [];
   playout(g, BLACK, rec);
-  const finalScore = areaScore(g.b) - KOMI;
+  // デモ対局も100局のうちの1局として数える
+  const d = { own: new Int32Array(SIZE), stB: new Int32Array(SIZE), stW: new Int32Array(SIZE) };
+  const finalScore = areaScore(g.b, d.own) - KOMI;
+  for (let p = 0; p < SIZE; p++) { if (g.b[p] === BLACK) d.stB[p]++; else if (g.b[p] === WHITE) d.stW[p]++; }
+  sim.games++; if (finalScore > 0) sim.bw++; sim.sum += finalScore;
+  addStats(d);
   demoGame = new Game(game.b); demoGame.ko = game.ko;
   demoGame.last = -1;
   let i = 0, c = BLACK;
@@ -923,6 +951,7 @@ function setView(v) {
   view = v;
   $('v20').classList.toggle('on', v === '20');
   $('vDemo').classList.toggle('on', v === 'demo');
+  $('vMix').classList.toggle('on', v === 'mix');
   draw();
 }
 
@@ -1072,6 +1101,21 @@ for (let i = 0; i < MOVES_EACH * 2; i++) {
   numPool.push(m);
 }
 
+// 100局の合成：終局時に石が残っていた割合を透明度、黒白の比を色で表す（点ごとに1つ、使うときに作る）
+const MIX_MAX_OPACITY = 0.7;
+const mixPool = new Map();
+const MIX_B = [0x14, 0x14, 0x14], MIX_W = [0xf6, 0xf3, 0xec];   // 見た目で均等になるようsRGBで混ぜる
+function mixStone(p) {
+  let m = mixPool.get(p);
+  if (!m) {
+    m = new THREE.Mesh(stoneGeo, new THREE.MeshStandardMaterial({ roughness: 0.4, transparent: true, depthWrite: false }));
+    m.position.set(wx(p) + jitter(p, 1), STONE_Y, wz(p) + jitter(p, 2));
+    scene.add(m);
+    mixPool.set(p, m);
+  }
+  return m;
+}
+
 // 地の予想（小さな四角）
 const ownGeo = new THREE.BoxGeometry(1, 0.03, 1);
 function ownMesh(color) {
@@ -1100,6 +1144,22 @@ function draw() {
   if (!game) return;
   const g = view === 'demo' && demoGame ? demoGame : game;
   const b = g.b;
+
+  // 合成表示：最初の20手の石はそのまま、それ以外の点は残っていた割合で薄く
+  mixPool.forEach(m => { m.visible = false; });
+  if (view === 'mix' && sim && sim.games) {
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const p = pt(x, y);
+      if (b[p] !== EMPTY) continue;
+      const nb = sim.stB[p], nw = sim.stW[p], f = (nb + nw) / sim.games;
+      if (f < 0.01) continue;
+      const m = mixStone(p);
+      m.material.opacity = MIX_MAX_OPACITY * f;
+      const t = nb / (nb + nw), c = i => (MIX_W[i] + (MIX_B[i] - MIX_W[i]) * t) / 255;
+      m.material.color.setRGB(c(0), c(1), c(2), THREE.SRGBColorSpace);
+      m.visible = true;
+    }
+  }
 
   let nb = 0, nw = 0;
   for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
@@ -1190,6 +1250,7 @@ $('restart').onclick = reset;
 $('skip').onclick = () => { if (sim) sim.until = Date.now(); finishSim(); };
 $('v20').onclick = () => setView('20');
 $('vDemo').onclick = () => setView('demo');
+$('vMix').onclick = () => setView('mix');
 $('showOwn').onchange = draw;
 $('camReset').onclick = resetCamera;
 
