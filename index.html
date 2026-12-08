@@ -82,8 +82,9 @@
       <label><input type="checkbox" id="showOwn"> 地の予想</label>
     </div>
     <div id="effectPanel" hidden>
-      <p class="note" id="effNote">20手の局面から石を1つだけ取り除いてネットに評価させ、元の局面と比べます。数字はその石の持ち主にとっての勝率と目数の得。盤の四角は、その石があることで黒寄り（黒い四角）・白寄り（白い四角）になった場所です。盤の石か下の一覧をクリックして選びます。</p>
+      <p class="note" id="effNote">空の盤に20個の石をランダムな順番で置いていき、置くたびにネットの評価がどれだけ動いたかをその石の取り分にして、順番を変えて平均しました（シャープレイ値）。数字はその石の持ち主にとっての勝率と目数の得で、全部足すと局面全体の差になります。盤の四角は、その石で黒寄り（黒い四角）・白寄り（白い四角）になった場所です。盤の石か下の一覧をクリックして選びます。</p>
       <div class="efflist" id="effList"></div>
+      <p class="note" id="effSum"></p>
     </div>
 
     <div class="controls">
@@ -403,6 +404,25 @@ function buildKataGoNet(tf, m) {
       const d = await out.data(); out.dispose();
       return d;
     },
+    // 勝率・目数・地の予想だけをまとめて（石の効果の計算用。手番側から見た値）
+    async valueBatch(sp, gl, B) {
+      const outs = tf.tidy(() => {
+        const [s, g] = inputs(sp, gl, B);
+        const v = bnA(cv(trunk(s, g), v1), v1bn, Q.v1a);
+        const h = actf(tf.add(tf.matMul(vpool(v), v2), v2b), Q.v2a);
+        return [tf.add(tf.matMul(h, v3), v3b), tf.add(tf.matMul(h, sv3), sv3b), tf.tanh(cv(v, ownW))];
+      });
+      const [val, sc, own] = await Promise.all(outs.map(o => o.data()));
+      outs.forEach(o => o.dispose());
+      const k = sc.length / B, win = new Float32Array(B), lead = new Float32Array(B);
+      for (let i = 0; i < B; i++) {
+        const a = val[i * 3], b = val[i * 3 + 1], c = val[i * 3 + 2], mx = Math.max(a, b, c);
+        const ew = Math.exp(a - mx), el = Math.exp(b - mx), en = Math.exp(c - mx), t = ew + el + en;
+        win[i] = ew / t;
+        lead[i] = sc[i * k + (k >= 3 ? 2 : 0)] * m.post.lead * (1 - en / t);
+      }
+      return { win, lead, own };
+    },
     // 1局面の全部：着手確率・勝率・目数・地の予想（すべて手番側から見た値）
     async evalOne(sp, gl) {
       const outs = tf.tidy(() => {
@@ -469,6 +489,7 @@ self.onmessage = e => {
 async function handle(m) {
   if (m.type === 'init') return init(m);
   if (m.type === 'eval') return evalPosition(m);
+  if (m.type === 'shapley') return shapley(m);
   if (m.type === 'run') return run(m);
 }
 
@@ -533,6 +554,58 @@ async function evalPosition(m) {
   fillNNInputs(g, m.toMove, m.hist, KOMI, sp, 0, gl, 0);
   const r = toBlackPerspective(await net.evalOne(sp, gl), m.toMove);
   postMessage({ type: 'eval', id: m.id, ...r });
+}
+
+// 石の効果（シャープレイ値）：空の盤に石をランダムな順番で置いていき、置くたびに評価が動いた分をその石の取り分にする。
+// 順番を変えて平均すると、全部の石の取り分の合計が「全部置いた局面 − 空の盤」にぴったり一致する。
+// 評価はどれも黒番・直前の手なしで行う（黒から見た値になる）。順番とその逆順を組にして揺らぎを減らす。
+async function shapley(m) {
+  const st = m.stones, n = st.length, B = m.batch;
+  const orders = [];
+  for (let k = 0; k < m.perms / 2; k++) {
+    const o = st.map((_, i) => i);
+    for (let i = n - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [o[i], o[j]] = [o[j], o[i]]; }
+    orders.push(o, o.slice().reverse());
+  }
+  // 評価する局面：空の盤＋各順番の途中局面（全部置いた局面は1回だけ）
+  const boards = [newBoard()];
+  for (const o of orders) {
+    const b = newBoard();
+    for (let j = 0; j < n - 1; j++) { b[st[o[j]].p] = st[o[j]].c; boards.push(b.slice()); }
+  }
+  const full = newBoard();
+  st.forEach(x => { full[x.p] = x.c; });
+  boards.push(full);
+
+  const R = boards.length, win = new Float32Array(R), lead = new Float32Array(R), own = new Float32Array(R * NN_PTS);
+  const sp = new Float32Array(B * NN_PTS * NN_SP), gl = new Float32Array(B * NN_GL);
+  for (let i0 = 0; i0 < R; i0 += B) {
+    const cnt = Math.min(B, R - i0);
+    for (let i = 0; i < cnt; i++) fillNNInputs(new Game(boards[i0 + i]), BLACK, [], KOMI, sp, i * NN_PTS * NN_SP, gl, i * NN_GL);
+    const r = await net.valueBatch(sp, gl, B);
+    for (let i = 0; i < cnt; i++) {
+      win[i0 + i] = r.win[i]; lead[i0 + i] = r.lead[i];
+      own.set(r.own.subarray(i * NN_PTS, (i + 1) * NN_PTS), (i0 + i) * NN_PTS);
+    }
+  }
+
+  // 取り分を足し込む
+  const sw = new Float64Array(n), sl = new Float64Array(n), so = new Float32Array(n * NN_PTS);
+  let idx = 1;
+  for (const o of orders) {
+    let prev = 0;
+    for (let j = 0; j < n; j++) {
+      const cur = j === n - 1 ? R - 1 : idx++, s = o[j];
+      sw[s] += win[cur] - win[prev]; sl[s] += lead[cur] - lead[prev];
+      for (let q = 0; q < NN_PTS; q++) so[s * NN_PTS + q] += own[cur * NN_PTS + q] - own[prev * NN_PTS + q];
+      prev = cur;
+    }
+  }
+  const K = orders.length;
+  for (let i = 0; i < n; i++) { sw[i] /= K; sl[i] /= K; }
+  for (let i = 0; i < so.length; i++) so[i] /= K;
+  postMessage({ type: 'shapley', id: m.id, win: sw, lead: sl, own: so, evals: R,
+    empty: { win: win[0], lead: lead[0] }, full: { win: win[R - 1], lead: lead[R - 1] } }, [so.buffer]);
 }
 
 // ネットの確率に従って1手選ぶ（-1はパス）
@@ -660,7 +733,7 @@ function initNN() {
   nn.worker.onmessage = e => {
     const d = e.data;
     if (d.type === 'ready') {
-      nn.ready = true; nn.batch = d.batch;
+      nn.ready = true; nn.batch = d.batch; nn.evalsPerSec = d.evalsPerSec;
       // 1分ほどで SIM_GAMES 局打てるよう、ネットが打つ手数の上限を決める（足りない分は簡易AIで最後まで）
       const m = Math.floor(d.evalsPerSec * SIM_AIM_MS / 1000 / SIM_GAMES);
       nn.nnMoves = m >= 20 ? Math.min(400, m) : 0;
@@ -671,7 +744,7 @@ function initNN() {
         nn.failed = true;
         setAIStatus('AI: ネットを読み込めませんでした（' + d.message + '）。簡易AIで続けます');
       } else if (nn.pending.has(d.id)) { nn.pending.get(d.id).reject(new Error(d.message)); nn.pending.delete(d.id); }
-    } else if (d.type === 'eval') {
+    } else if (d.type === 'eval' || d.type === 'shapley') {
       const p = nn.pending.get(d.id);
       if (p) { nn.pending.delete(d.id); p.resolve(d); }
     } else if (d.type === 'progress') {
@@ -689,13 +762,14 @@ function initNN() {
   nn.worker.postMessage({ type: 'init', ...NN_CONFIG });
 }
 
-function nnEval(board, ko, toMove, hist) {
+function nnRequest(msg) {
   const id = nn.nextId++;
   return new Promise((resolve, reject) => {
     nn.pending.set(id, { resolve, reject });
-    nn.worker.postMessage({ type: 'eval', id, board, ko, toMove, hist });
+    nn.worker.postMessage({ ...msg, id });
   });
 }
+const nnEval = (board, ko, toMove, hist) => nnRequest({ type: 'eval', board, ko, toMove, hist });
 const recentHist = () => moves.slice(-5).map(m => ({ p: m.p, c: m.c }));
 
 // ネットの確率から1手選ぶ（CPUの布石用。温度を下げて良い手を選びやすく）
@@ -831,12 +905,11 @@ function startSim() {
   $('vEff').hidden = !nn.ready;
   if (nn.ready) {
     const runId = sim.runId;
-    const baseP = nnEval(game.b, game.ko, BLACK, recentHist());
-    baseP.then(r => {
+    nnEval(game.b, game.ko, BLACK, recentHist()).then(r => {
       if (!sim || sim.runId !== runId) return;
       sim.est = r; updateSimUI(); draw();
     }).catch(() => {});
-    computeEffects(baseP, runId);   // 打ち切りより先に評価が回るよう、runより前に頼む
+    computeEffects(runId);   // 打ち切りより先に計算が回るよう、runより前に頼む
   }
   simTimer = setInterval(updateSimUI, 150);
   if (sim.useNN) {
@@ -865,32 +938,37 @@ function startSim() {
   startDemo();
 }
 
-// ---------- 石の効果：1つ取り除いた局面とのネットの評価の差 ----------
-function computeEffects(baseP, runId) {
-  const hist = recentHist();
-  const jobs = moves.map(m => {
-    if (game.b[m.p] !== m.c) return Promise.resolve(null);   // もう取られている石
-    const b = game.b.slice(); b[m.p] = EMPTY;
-    return nnEval(b, -1, BLACK, hist.filter(h => h.p !== m.p));
-  });
-  Promise.all([baseP, ...jobs]).then(([base, ...rs]) => {
+// ---------- 石の効果：シャープレイ値（計算はWorker） ----------
+function computeEffects(runId) {
+  const idx = [], stones = [];
+  moves.forEach((m, i) => { if (game.b[m.p] === m.c) { idx.push(i); stones.push({ p: m.p, c: m.c }); } });   // 取られた石は除く
+  // 2秒ほどで終わる順番の数（多いほど正確。8〜60通り）
+  const perms = 2 * Math.max(4, Math.min(30, Math.floor((nn.evalsPerSec || 100) * 2 / stones.length / 2)));
+  nnRequest({ type: 'shapley', stones, perms, batch: nn.batch }).then(r => {
     if (!sim || sim.runId !== runId) return;
-    sim.effects = rs.map((r, i) => {
-      if (!r) return null;
-      const s = moves[i].c === BLACK ? 1 : -1, own = new Float32Array(N * N);
-      for (let k = 0; k < N * N; k++) own[k] = base.own[k] - r.own[k];   // 黒から見た差
-      return { win: s * (base.winBlack - r.winBlack), lead: s * (base.leadBlack - r.leadBlack), own };
+    sim.effects = moves.map(() => null);
+    idx.forEach((mi, k) => {
+      const s = moves[mi].c === BLACK ? 1 : -1;
+      sim.effects[mi] = { win: s * r.win[k], lead: s * r.lead[k], own: r.own.subarray(k * N * N, (k + 1) * N * N) };
     });
+    sim.effectTotals = { empty: r.empty, full: r.full, perms };
     renderEffects();
     if (view === 'effect') draw();
   }).catch(() => { $('effList').textContent = '計算できませんでした。'; });
 }
 
 const signed = (v, d) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(d);
+const margin = v => (v >= 0 ? '黒 +' : '白 +') + Math.abs(v).toFixed(1) + '目';
 function renderEffects() {
   const list = $('effList');
   list.textContent = '';
+  $('effSum').textContent = '';
   if (!sim || !sim.effects) { list.textContent = '計算中…'; return; }
+  let sb = 0, sw = 0;
+  moves.forEach((m, i) => { const e = sim.effects[i]; if (e) { if (m.c === BLACK) sb += e.lead; else sw += e.lead; } });
+  const t = sim.effectTotals;
+  $('effSum').textContent = `黒の石の合計 ${signed(sb, 1)}目、白の石の合計 ${signed(sw, 1)}目、差は${margin(sb - sw)}。` +
+    `空の盤（${margin(t.empty.lead)}）から20手の局面（${margin(t.full.lead)}）への変化とちょうど同じになります。`;
   moves.forEach((m, i) => {
     const e = sim.effects[i], bt = document.createElement('button');
     bt.innerHTML = `<span class="n">${i + 1}</span><span class="dot ${m.c === BLACK ? 'b' : 'w'}"></span>` +
